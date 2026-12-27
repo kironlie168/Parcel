@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+*.zip
+*.spec
+build/
+dist/
+data/
+profiles/
+*.sqlite*
+*.db
+*.log
+*.xlsx
+*.csv
+.env*
+settings.json

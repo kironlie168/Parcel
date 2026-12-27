@@ -1,0 +1,755 @@
+import tempfile
+import threading
+import unittest
+from contextlib import closing, nullcontext
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+from playwright.sync_api import sync_playwright
+
+import engine as e
+
+A = "B077BDWKPV"
+AREA = "fr-93120"
+CFG = dict(
+    area=AREA,
+    site="fr",
+    zip="93120",
+    pages=2,
+    low=25,
+    high=1000,
+    days=5,
+    stock=True,
+    amazon=True,
+    exclude=[],
+    wait=1,
+    mode="搜索和详情",
+    limit=4,
+    interval=1,
+    profile="默认",
+)
+HOME = '<span id="glow-ingress-line2">93120</span>'
+SEARCH = HOME + f'<div data-component-type="s-search-result" data-asin="{A}"></div>'
+ITEM = (
+    HOME
+    + f"""<input id="ASIN" value="{A}"><span id="productTitle">Test</span>
+<span id="availability">En stock</span><span id="priceblock_ourprice">29,90€</span>
+<div id="deliveryBlockMessage">Livraison demain</div>
+<div id="merchantInfoFeature_feature_div">Expéditeur / Vendeur <span class="offer-display-feature-text-message">Amazon</span></div>
+<img id="landingImage" src="https://m.media-amazon.com/images/I/abc.jpg">"""
+)
+
+
+class TestV7(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.patch = patch.object(e, "DATA", Path(tmp.name))
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def test_extension_scope(self):
+        import json
+
+        db = e.workspace_dir(CFG) / "Default"
+        self.assertEqual(e.seller_status(CFG), "未检测到")
+        manifest = db / "Extensions" / e.SELLER_ID / "5.0.7_0" / "manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("{}")
+        for disabled, want in [([], "已安装 5.0.7"), ([1], "已停用")]:
+            (db / "Secure Preferences").write_text(
+                json.dumps(
+                    {
+                        "extensions": {
+                            "settings": {
+                                e.SELLER_ID: {
+                                    "path": "5.0.7_0",
+                                    "disable_reasons": disabled,
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+            self.assertEqual(e.seller_status(CFG), want)
+        self.assertEqual(e.seller_status(dict(CFG, zip="75001")), "未检测到")
+        self.assertEqual(e.seller_status(dict(CFG, profile="工作区 2")), "未检测到")
+        with self.assertRaises(ValueError):
+            e.workspace_dir(dict(CFG, profile="Profile 1"))
+
+    def test_guards(self):
+        for s, code, host in [
+            (HOME, 503, "fr"),
+            (HOME, 200, "it"),
+            (HOME.replace("93120", "75001"), 200, "fr"),
+            (HOME + '<input id="captchacharacters">', 200, "fr"),
+        ]:
+            with self.assertRaises(ValueError):
+                e.verify(e.Selector(s), "https://www.amazon." + host, code, CFG)
+
+    def test_filters(self):
+        for before, after, state in [
+            ("Test", "Test", "合格"),
+            ("En stock", "Il ne reste que 2 en stock", "库存不符"),
+            ("demain", "31 décembre", "时效不符"),
+            ("€", "$", "待核实"),
+            ("Amazon", "Other", "发货方不符"),
+            ("29,90", "1000,01", "价格不符"),
+            (A, "B077BDWKPA", "变体未确认"),
+        ]:
+            self.assertEqual(
+                e.detail(
+                    e.Selector(ITEM.replace(before, after)), A, CFG, date(2026, 12, 25)
+                )[0],
+                state,
+            )
+
+    def test_queue(self):
+        with closing(e.database()) as c, c:
+            self.assertEqual(e.push(c, AREA, "商品", [A, A]), 1)
+            self.assertEqual(e.push(c, AREA, "商品", [A]), 0)
+            self.assertEqual(e.push(c, "fr-75001", "商品", [A]), 1)
+        with closing(e.database()) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 2)
+
+    def test_page_limit_and_drain(self):
+
+        with closing(e.database()) as db, db:
+            e.push(db, AREA, "搜索", [f"query{x}" for x in range(10)])
+        visits = []
+
+        def visit(url):
+            visits.append(url)
+            return e.Selector(ITEM if "/dp/" in url else SEARCH)
+
+        stop = threading.Event()
+        with patch.object(e, "browser", return_value=nullcontext(visit)):
+            config = dict(CFG, limit=5, interval=0, mode="只搜索")
+            self.assertIn("上限", e.run(config, stop, lambda _: None))
+            self.assertEqual(len(visits), 5)
+            config.update(limit=0, mode="搜索和详情")
+            stop.set()
+            self.assertIn("暂停", e.run(config, stop, lambda _: None))
+            self.assertEqual(len(visits), 5)
+            stop.clear()
+            self.assertIn("已完成", e.run(config, stop, lambda _: None))
+            self.assertEqual(len(visits), 11)
+            self.assertIn("/dp/", visits[5])
+        with closing(e.database()) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM tasks WHERE state='待处理'"
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_empty_and_unknown_continue(self):
+        from unittest.mock import Mock
+
+        cfg = dict(
+            CFG, mode=e.lean.MODE, seller_assist=True, interval=0, limit=0, pages=0
+        )
+        with closing(e.database(True)) as db, db:
+            e.push(
+                db,
+                AREA,
+                "搜索",
+                ["Jimmy aspirateur eau et poussière 800W", "empty", "blank", "next"],
+            )
+        pages = iter(
+            [
+                HOME
+                + '<h1>0 résultats pour « Jimmy »</h1><a class="s-pagination-next" href="/s?page=2">Next</a>',
+                HOME + '<div class="s-no-results-result">--</div>',
+                HOME,
+                SEARCH,
+            ]
+        )
+        tab = Mock()
+        tab.content.return_value = HOME
+
+        def fetch(tab, url, cfg):
+            tab.url = url
+            return e.Selector(next(pages))
+
+        stop = Mock()
+        stop.is_set.return_value = stop.wait.return_value = False
+        with (
+            patch.object(e, "seller_status", return_value="已安装 5"),
+            patch.object(e, "workspace", return_value=nullcontext(tab)),
+            patch.object(e, "locate"),
+            patch.object(e, "fetch", side_effect=fetch) as reads,
+            patch.object(e.lean, "scan", return_value=(e.Selector(SEARCH), {})) as scan,
+        ):
+            self.assertIn("已完成", e.run(cfg, stop, lambda _: None))
+            self.assertIn("没有待处理", e.run(cfg, stop, lambda _: None))
+            self.assertEqual(reads.call_count, 4)
+            scan.assert_called_once()
+            tab.content.assert_called_once()
+            stop.wait.assert_any_call(3)
+        with closing(e.database(True)) as db:
+            self.assertEqual(
+                [r[0] for r in db.execute("SELECT state FROM tasks ORDER BY rowid")],
+                ["无结果", "无结果", "待复查", "已搜索"],
+            )
+
+    def test_empty_delayed_and_blocked(self):
+        from unittest.mock import Mock
+
+        url = "https://www.amazon.fr/s?k=test"
+        tab = Mock(url=url)
+        cfg = dict(CFG, seller_assist=False)
+        stop = Mock()
+        stop.wait.return_value = False
+        with patch.object(e, "fetch", return_value=e.Selector(HOME)):
+            tab.content.return_value = SEARCH
+            doc, _ = e.search_results(tab, url, cfg, print, stop)
+            self.assertEqual(e.search_ids(doc), [A])
+            tab.content.return_value = (
+                HOME + '<form action="/errors/validateCaptcha"></form>'
+            )
+            with self.assertRaises(e.SiteNotice):
+                e.search_results(tab, url, cfg, print, stop)
+            tab.content.return_value = HOME
+            tab.url = "https://www.amazon.fr/ap/signin"
+            with self.assertRaises(e.SiteNotice):
+                e.search_results(tab, url, cfg, print, stop)
+        for msg in [
+            "Aucun résultat pour",
+            "Pas de résultats",
+            "Keine Ergebnisse",
+            "Nessun risultato",
+            "Sin resultados",
+            "No results",
+        ]:
+            self.assertTrue(e.empty_search(e.Selector(f"<h2>{msg}</h2>")))
+
+    def test_recovery(self):
+        from unittest.mock import Mock
+        from playwright.sync_api import TimeoutError as PWTimeout
+
+        cfg = dict(CFG, mode=e.lean.MODE, seller_assist=False, limit=1, interval=15)
+        with closing(e.database(True)) as db, db:
+            e.push(db, AREA, "搜索", ["one", "two"])
+        visit = Mock(
+            side_effect=[
+                PWTimeout("slow"),
+                e.lean.PluginUnavailable("loading"),
+                (e.Selector(SEARCH), None),
+            ]
+        )
+        stop = Mock()
+        stop.wait.return_value = stop.is_set.return_value = False
+        with patch.object(
+            e, "browser", side_effect=lambda *args: nullcontext(visit)
+        ) as factory:
+            self.assertIn("上限", e.run(cfg, stop, lambda _: None))
+            self.assertEqual(factory.call_count, 2)
+            self.assertEqual(visit.call_count, 3)
+            self.assertEqual(len(set(str(c) for c in visit.call_args_list)), 1)
+            stop.wait.assert_any_call(15)
+            stop.wait.assert_any_call(30)
+        with closing(e.database(True)) as db:
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where state='已收录'"
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where state='待处理'"
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_recovery_pause_and_guards(self):
+        from unittest.mock import Mock
+
+        cfg = dict(CFG, mode="只搜索", interval=0)
+        with closing(e.database()) as db, db:
+            e.push(db, AREA, "搜索", ["one"])
+        for exc in (
+            e.SiteNotice("captcha"),
+            ValueError("HTTP 429"),
+            ValueError("HTTP 403"),
+        ):
+            visit = Mock(side_effect=exc)
+            with (
+                patch.object(e, "browser", return_value=nullcontext(visit)),
+                self.assertRaises(ValueError),
+            ):
+                e.run(cfg, threading.Event(), lambda _: None)
+            visit.assert_called_once()
+        stop = threading.Event()
+        visit = Mock(side_effect=e.TemporaryFailure("timeout"))
+        with patch.object(e, "browser", return_value=nullcontext(visit)):
+            self.assertIn(
+                "暂停",
+                e.run(cfg, stop, lambda m: stop.set() if "自动恢复" in m else None),
+            )
+            visit.assert_called_once()
+            with self.assertRaises(e.TemporaryFailure):
+                e.run(dict(cfg, auto_recover=False), threading.Event(), lambda _: None)
+        with closing(e.database()) as db:
+            self.assertEqual(
+                db.execute("select state from tasks").fetchone()[0], "待处理"
+            )
+
+    def test_recovery_defer(self):
+        from unittest.mock import Mock
+
+        cfg = dict(CFG, mode="只搜索", interval=0, limit=0)
+        with closing(e.database()) as db, db:
+            e.push(db, AREA, "搜索", ["one", "two", "three", "four", "five"])
+        visit = Mock(
+            side_effect=[e.TemporaryFailure("502")] * 4
+            + [e.Selector(SEARCH)]
+            + [ConnectionResetError("reset")] * 12
+        )
+        with (
+            patch.object(e, "browser", side_effect=lambda *x: nullcontext(visit)),
+            patch.object(e, "RETRY_DELAYS", (0, 0, 0)),
+            self.assertRaisesRegex(ValueError, "连续 3 项"),
+        ):
+            e.run(cfg, threading.Event(), lambda _: None)
+        with closing(e.database()) as db:
+            self.assertEqual(
+                [
+                    r[0]
+                    for r in db.execute(
+                        "select state from tasks where kind='搜索' order by rowid"
+                    )
+                ],
+                ["待复查", "已搜索", "待复查", "待复查", "待处理"],
+            )
+
+    def test_chrome_restart(self):
+        cfg = dict(CFG, mode=e.lean.MODE, seller_assist=False, interval=0, wait=0)
+        with closing(e.database(True)) as db, db:
+            e.push(db, AREA, "搜索", ["one"])
+        with sync_playwright() as pw:
+            typ = type(pw.chromium)
+            original = typ.launch_persistent_context
+        paths = []
+
+        def launch(browser, *args, **kwargs):
+            paths.append(args[0])
+            kwargs["headless"] = True
+            ctx = original(browser, *args, **kwargs)
+            ctx.route(
+                "**/*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=HOME if e.urlsplit(route.request.url).path == "/" else SEARCH,
+                ),
+            )
+            return ctx
+
+        fetch = e.fetch
+
+        def interrupt(tab, url, cfg, home=False):
+            if not home and len(paths) == 1:
+                tab.context.close()
+            return fetch(tab, url, cfg, home)
+
+        with (
+            patch.object(typ, "launch_persistent_context", launch),
+            patch.object(e, "fetch", interrupt),
+            patch.object(e, "RETRY_DELAYS", (0, 0, 0)),
+        ):
+            self.assertIn("已完成", e.run(cfg, threading.Event(), lambda _: None))
+        self.assertEqual(paths, [str(e.workspace_dir(cfg))] * 2)
+        with closing(e.database(True)) as db:
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where state='已收录'"
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_paging_chrome(self):
+        cfg = dict(
+            CFG,
+            mode=e.lean.MODE,
+            interval=0,
+            wait=0,
+            limit=1,
+            pages=0,
+            seller_assist=False,
+            free_fr=True,
+            bestsellers=True,
+        )
+        with closing(e.database(True)) as db, db:
+            e.push(db, AREA, "搜索", ["alpha", "beta"])
+        with sync_playwright() as pw:
+            typ = type(pw.chromium)
+            original = typ.launch_persistent_context
+        visits = []
+
+        def launch(browser, *args, **kwargs):
+            kwargs["headless"] = True
+            ctx = original(browser, *args, **kwargs)
+
+            def respond(route):
+                u = e.urlsplit(route.request.url)
+                html = HOME
+                if u.path.startswith("/s"):
+                    q = e.parse_qs(u.query)
+                    key = q["k"][0]
+                    n = int(q["page"][0])
+                    visits.append((key, n, q))
+                    html = SEARCH + f'<span class="s-pagination-selected">{n}</span>'
+                    if key == "alpha" and n < 3:
+                        css = "s-pagination-next" if n == 1 else "s-pagination-item"
+                        html += f'<div class="s-pagination-strip"><a class="{css}" href="/s/ref=sr_pg_{n + 1}?page={n + 1}&amp;k=alpha&amp;pageToken=ab%2B{n}&amp;qid=111">Suivant</a></div>'
+                    else:
+                        html += '<span class="s-pagination-next s-pagination-disabled">Suivant</span>'
+                route.fulfill(status=200, content_type="text/html", body=html)
+
+            ctx.route("**/*", respond)
+            return ctx
+
+        messages = []
+        with patch.object(typ, "launch_persistent_context", launch):
+            self.assertIn("上限", e.run(cfg, threading.Event(), messages.append))
+            self.assertIn(
+                "已完成", e.run(dict(cfg, limit=0), threading.Event(), messages.append)
+            )
+        self.assertEqual(
+            [(k, n) for k, n, _ in visits],
+            [("alpha", 1), ("alpha", 2), ("alpha", 3), ("beta", 1)],
+        )
+        self.assertEqual(visits[1][2]["pageToken"], ["ab+1"])
+        self.assertEqual(visits[2][2]["pageToken"], ["ab+2"])
+        self.assertTrue(
+            all(q["s"] == [e.BEST] and q["rh"] == [e.FREE_FR] for _, _, q in visits)
+        )
+        self.assertIn("翻页 · 已到末页", messages)
+
+    def test_wrong_page_and_cap(self):
+        from unittest.mock import Mock
+
+        url = "https://www.amazon.fr/s?k=a&page=2"
+        tab = Mock(url=url)
+        doc = e.Selector(SEARCH + '<span class="s-pagination-selected">1</span>')
+        with (
+            patch.object(e, "fetch", return_value=doc),
+            self.assertRaisesRegex(e.TemporaryFailure, "实际显示第 1 页"),
+        ):
+            e.search_results(tab, url, CFG, print, threading.Event())
+        with closing(e.database(True)) as db, db:
+            e.push(db, AREA, "搜索", ["a"], page=2)
+        with patch.object(e, "browser", side_effect=AssertionError):
+            msg = e.run(dict(CFG, mode=e.lean.MODE, pages=1), threading.Event(), print)
+            self.assertIn("超过每词页数上限", msg)
+
+    def test_keyword_paging(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        with closing(e.database()) as db, db:
+            e.push(db, AREA, "搜索", ["alpha", "beta"])
+        visits = []
+
+        def visit(url):
+            query = parse_qs(urlsplit(url).query)
+            key = query["k"][0]
+            page = int(query["page"][0])
+            visits.append((key, page))
+            self.assertLessEqual(page, 3)
+            if key == "alpha" and page == 3:
+                return e.Selector(SEARCH)
+            state = 'aria-disabled="true"' if key == "beta" and page == 2 else ""
+            return e.Selector(
+                SEARCH
+                + f'<a class="s-pagination-next" {state} href="/s?k={key}&amp;page={page + 1}&amp;marker=1">Suivant</a>'
+            )
+
+        stop = threading.Event()
+        cfg = dict(CFG, mode="只搜索", pages=0, limit=2, interval=0)
+        with patch.object(e, "browser", return_value=nullcontext(visit)):
+            self.assertIn("上限", e.run(cfg, stop, lambda _: None))
+            self.assertEqual(visits, [("alpha", 1), ("alpha", 2)])
+            cfg["limit"] = 0
+            self.assertIn("已完成", e.run(cfg, stop, lambda _: None))
+            self.assertEqual(
+                visits,
+                [("alpha", 1), ("alpha", 2), ("alpha", 3), ("beta", 1), ("beta", 2)],
+            )
+            with closing(e.database()) as db, db:
+                e.push(db, AREA, "搜索", ["fixed"])
+            self.assertIn("已完成", e.run(dict(cfg, pages=1), stop, lambda _: None))
+            self.assertEqual(visits[5:], [("fixed", 1)])
+        for target in ["/s?page=1", "https://example.com/s?page=2", "#", "/s?page=3"]:
+            doc = e.Selector(f'<a class="s-pagination-next" href="{target}">next</a>')
+            self.assertIsNone(e.next_search_path(doc, "fr", 1))
+
+    def test_manual_window_and_verification(self):
+        with closing(e.database()) as c, c:
+            e.push(c, AREA, "搜索", ["offline"])
+        with sync_playwright() as pw:
+            typ = type(pw.chromium)
+            original = typ.launch_persistent_context
+        calls = []
+        paths = []
+        stop = threading.Event()
+        notes = []
+
+        def record(message):
+            notes.append(message)
+            if message.startswith(("独立工作区已打开", "等待查看")):
+                stop.set()
+
+        def launch(browser, *args, **kwargs):
+            paths.append(args[0])
+            kwargs["headless"] = True
+            ctx = original(browser, *args, **kwargs)
+
+            def respond(route):
+                if route.request.is_navigation_request():
+                    calls.append(route.request.url)
+                route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body='<title>Robot Check</title><input id="captchacharacters">',
+                )
+
+            ctx.route("**/*", respond)
+            return ctx
+
+        with patch.object(typ, "launch_persistent_context", launch):
+            e.preview(CFG, stop, record)
+            self.assertTrue(stop.is_set())
+            stop.clear()
+            with self.assertRaisesRegex(e.SiteNotice, "站点首页.*人工验证"):
+                e.run(CFG, stop, record)
+        self.assertTrue(stop.is_set())
+        self.assertEqual(paths[0], paths[1])
+        self.assertEqual(calls, ["https://www.amazon.fr/"] * 2)
+        with closing(e.database()) as c:
+            self.assertEqual(
+                c.execute("SELECT state FROM tasks").fetchone()[0], "待处理"
+            )
+
+    def test_preview_postcode_and_sandbox(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def offline(cfg):
+            with orig(cfg) as tab:
+                tab.goto("chrome://version")
+                args = tab.locator("#command_line").inner_text(timeout=4000)
+                self.assertIn("--user-data-dir", args)
+                self.assertNotIn("--no-sandbox", args)
+                self.assertNotIn("--disable-extensions", args.split())
+                tab.goto("chrome://extensions/")
+                self.assertTrue(tab.url.startswith("chrome://extensions/"))
+                html = """<span id="glow-ingress-line2">Japon</span>
+                <button id="nav-global-location-popover-link">Location</button>
+                <input id="GLUXZipUpdateInput">
+                <div id="GLUXZipUpdate"><input type="button" value="OK" onclick="document.getElementById('glow-ingress-line2').innerText=document.getElementById('GLUXZipUpdateInput').value"></div>"""
+                tab.context.route(
+                    "**/*",
+                    lambda r: r.fulfill(
+                        status=200, content_type="text/html", body=html
+                    ),
+                )
+                yield tab
+
+        orig = e.workspace
+        stop = threading.Event()
+
+        def logger(message):
+            if message.startswith("已核对配送邮编 93120"):
+                stop.set()
+
+        with patch.object(e, "workspace", offline), patch.object(e, "hold_tab"):
+            e.preview(CFG, stop, logger)
+        self.assertTrue(stop.is_set())
+
+    def test_plugin_without_delivery(self):
+        from unittest.mock import Mock
+
+        tab = Mock(url="https://www.amazon.fr/s?k=test")
+        tab.evaluate.return_value = -1
+        stop = Mock()
+        stop.wait.return_value = stop.is_set.return_value = False
+        html = SEARCH.replace(
+            "</div>",
+            f'<div class="quick-view-ext"><span class="font-weight-b">{A}</span></div></div>',
+        ) + SEARCH.replace(A, "B012345678")
+        tab.content.return_value = html
+        _, items = e.lean.scan(tab, e.Selector(html), CFG, print, stop)
+        self.assertEqual(stop.wait.call_count, 2)
+        self.assertEqual(e.lean.decision(items[A], CFG, date.today()), "配送未确认")
+        tab.content.return_value = SEARCH
+        with (
+            patch.object(e.lean.time, "monotonic", side_effect=[0, 13]),
+            self.assertRaisesRegex(ValueError, "未匹配"),
+        ):
+            e.lean.scan(tab, e.Selector(SEARCH), CFG, print, stop)
+
+    def test_direct(self):
+        cfg = dict(CFG, mode=e.lean.MODE, free_fr=True, bestsellers=True, interval=0)
+        with closing(e.database(True)) as db, db:
+            e.push(db, AREA, "搜索", ["robot piscine"])
+        with patch.object(e, "browser", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "卖家精灵"):
+                e.run(cfg, threading.Event(), print)
+        cfg.update(seller_assist=False)
+        seen = []
+
+        def fetch(tab, url, cfg):
+            tab.url = url
+            seen.append(e.parse_qs(e.urlsplit(url).query))
+            extra = (
+                '<a class="s-pagination-next" href="/s?page=2">Next</a>'
+                if len(seen) == 1
+                else SEARCH.replace(A, "B012345678")
+            )
+            return e.Selector(SEARCH + SEARCH + extra)
+
+        with (
+            patch.object(e, "workspace", return_value=nullcontext(threading.Event())),
+            patch.object(e, "locate"),
+            patch.object(e, "fetch", side_effect=fetch),
+            patch.object(e, "seller_status", side_effect=AssertionError),
+            patch.object(e.lean, "scan", side_effect=AssertionError),
+            patch.object(e.lean, "decision", side_effect=AssertionError),
+        ):
+            e.run(cfg, threading.Event(), lambda _: None)
+        self.assertEqual([d["page"] for d in seen], [["1"], ["2"]])
+        for d in seen:
+            self.assertEqual(d["rh"], [e.FREE_FR])
+            self.assertEqual(d["s"], [e.BEST])
+        with closing(e.database(True)) as db:
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where state='已收录'"
+                ).fetchone()[0],
+                2,
+            )
+            for assist, n in ((True, 1), (False, 3)):
+                path = e.DATA / "test.xlsx"
+                e.lean.export_ids(db, AREA, path, assist)
+                self.assertEqual(e.load_workbook(path).active.max_row, n)
+        for free in (True, False):
+            for sort in (True, False):
+                url = e.search_url(
+                    "https://www.amazon.fr",
+                    dict(key="test", page=2),
+                    dict(cfg, free_fr=free, bestsellers=sort),
+                )
+                args = e.parse_qs(e.urlsplit(url).query)
+                self.assertEqual("rh" in args, free)
+                self.assertEqual("s" in args, sort)
+
+    @patch.object(e, "seller_status", return_value="已安装 5.0.7")
+    def test_qualified_ids(self, status):
+        import asin_search as lean
+
+        cfg = dict(CFG, mode=lean.MODE, limit=0, interval=0)
+        source = SEARCH.replace(
+            "</div>",
+            f"""<h2>Test Robot</h2>
+        <span class="a-price"><span class="a-offscreen">29,90 €</span></span>
+        <div class="quick-view-ext"><span class="font-weight-b">{A}</span><span class="offers-button">Fulfillment: AMZ</span></div>
+        <div class="udm-primary-delivery-message">Livraison GRATUITE demain</div></div>""",
+        )
+        doc = e.Selector(source)
+        x = lean.card(doc.css(lean.SEL)[0])
+        base = date(2026, 12, 25)
+        for edits, state in [
+            ({}, "合格"),
+            ({"mode": "FBA"}, "合格"),
+            ({"mode": "FBM"}, "FBM"),
+            ({"mode": ""}, "配送未确认"),
+            ({"conflict": True}, "配送未确认"),
+            ({"price": 2499}, "价格不符或未知"),
+            ({"price": None}, "价格不符或未知"),
+            ({"stock": "Il ne reste plus que 11 exemplaire(s) en stock."}, "库存不足"),
+            ({"stock": "Actuellement indisponible"}, "库存不足"),
+            ({"primary": "29 - 31 déc."}, "时效不符或未知"),
+            ({"primary": "4 - 6 janv.", "secondary": "mer. 30 déc."}, "合格"),
+            ({"primary": ""}, "时效不符或未知"),
+        ]:
+            self.assertEqual(lean.decision(dict(x, **edits), cfg, base), state)
+        self.assertEqual(
+            lean.decision(x, dict(cfg, exclude=["roBot"]), base), "标题不符"
+        )
+        self.assertEqual(lean.deadline("4 - 6 janv.", "fr", base), date(2027, 1, 6))
+        with closing(e.database(True)) as db, db:
+            e.push(db, AREA, "搜索", ["test1", "test2"])
+        seen = []
+
+        def visit(url):
+            self.assertEqual(e.urlsplit(url).path, "/s")
+            seen.append(url)
+            return doc, {A: x}
+
+        with (
+            patch.object(e, "browser", return_value=nullcontext(visit)),
+            patch.object(e, "detail", side_effect=AssertionError),
+        ):
+            e.run(cfg, threading.Event(), lambda _: None)
+        self.assertEqual(len(seen), 2)
+        with closing(e.database(True)) as db:
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where state='待处理'"
+                ).fetchone()[0],
+                0,
+            )
+            f = e.DATA / "asin.xlsx"
+            lean.export_ids(db, AREA, f)
+            w = e.load_workbook(f)
+            self.assertEqual(list(w.active.values), [("ASIN",), (A,)])
+            w.close()
+
+    def test_chrome_offline(self):
+        with closing(e.database()) as c, c:
+            e.push(c, AREA, "搜索", ["=demo"])
+        with sync_playwright() as pw:
+            typ = type(pw.chromium)
+            orig = typ.launch_persistent_context
+
+            def launch(browser, *a, **kw):
+                kw["headless"] = True
+                ctx = orig(browser, *a, **kw)
+
+                def respond(route):
+                    path = e.urlsplit(route.request.url).path
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body=ITEM
+                        if path.startswith("/dp/")
+                        else SEARCH
+                        if path == "/s"
+                        else HOME,
+                    )
+
+                ctx.route("**/*", respond)
+                return ctx
+
+        with patch.object(typ, "launch_persistent_context", launch):
+            self.assertIn("已完成", e.run(CFG, threading.Event(), print))
+        with closing(e.database()) as c:
+            self.assertEqual(
+                c.execute("SELECT state FROM tasks WHERE kind='商品'").fetchone()[0],
+                "合格",
+            )
+            f = e.DATA / "sample.xlsx"
+            e.export(c, AREA, f)
+            book = e.load_workbook(f)
+            self.assertEqual(book.worksheets[0]["A2"].value, A)
+            self.assertEqual(book.worksheets[0]["D2"].value, 29.9)
+            self.assertEqual(book.worksheets[2]["A2"].data_type, "s")
+            book.close()
+            self.assertEqual(e.readfile(f, "商品"), [A])
+
+
+if __name__ == "__main__":
+    unittest.main()

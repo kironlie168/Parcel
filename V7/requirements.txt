@@ -1,0 +1,5 @@
+scrapling[fetchers]==0.5.4
+openpyxl==3.1.5
+tzdata==2026.6
+pywin32==312
+PySide6-Essentials==6.12.1
