@@ -618,8 +618,13 @@ class TestV7(unittest.TestCase):
         self.assertEqual(ip.node_name({("A",), ("B",)}), "多个节点")
         tab = Mock()
         page = tab.context.new_page.return_value
-        page.goto.return_value = Mock(status=200, url="https://api.ipify.org/", text=Mock(return_value="8.8.8.8"))
-        routes = {"www.amazon.fr": {("巴黎 01", "自动选择", "代理")}, ip.PROBES[0]: {("B",)}}
+        page.goto.return_value = Mock(
+            status=200, url="https://api.ipify.org/", text=Mock(return_value="8.8.8.8")
+        )
+        routes = {
+            "www.amazon.fr": {("巴黎 01", "自动选择", "代理")},
+            ip.PROBES[0]: {("B",)},
+        }
         with patch.object(ip, "routes", return_value=routes):
             result = ip.measure(tab, "fr")
             self.assertEqual(result["state"], "分流不同")
@@ -1092,6 +1097,90 @@ class TestV7(unittest.TestCase):
             self.assertEqual(book.worksheets[2]["A2"].data_type, "s")
             book.close()
             self.assertEqual(e.readfile(f, "商品"), [A])
+
+
+class ControllerTests(unittest.TestCase):
+    def test_compat(self):
+        import clash_local as c
+        import exit_ip as ip
+
+        hosts = ("www.amazon.fr", "api.ipify.org")
+        ports = {("127.0.0.1", 9097): ""}
+        data = {
+            "connections": [
+                {
+                    "metadata": {
+                        "host": "1.2.3.4",
+                        "sniffHost": "www.amazon.fr:443",
+                        "process": r"C:\test\Chrome.exe",
+                    },
+                    "chains": ["Paris", "Group"],
+                }
+            ]
+        }
+        with (
+            patch.object(c, "controllers", return_value=(["old", "new"], ports)),
+            patch.object(ip, "_read_pipe", side_effect=[OSError(), data]),
+        ):
+            self.assertEqual(ip.routes(hosts)[hosts[0]], {("Paris", "Group")})
+        with (
+            patch.object(c, "controllers", return_value=([], ports)),
+            patch.object(c, "read_http", side_effect=[data, PermissionError("auth")]),
+        ):
+            self.assertEqual(ip.routes(hosts).via, "本机 HTTP")
+            self.assertIn("认证失败", ip.routes(hosts).reason)
+        with patch.object(c, "controllers", return_value=([], {})):
+            self.assertIn("未发现", ip.routes(hosts).reason)
+
+    def test_discovery(self):
+        import clash_local as c
+
+        cfg = [
+            {
+                "external-controller": "127.0.0.1:9097",
+                "external-controller-pipe": c.PREFIX + "custom",
+            },
+            {"external-controller": "example.org:9999"},
+        ]
+        with (
+            patch.object(c, "configs", return_value=cfg),
+            patch.object(c.os, "listdir", return_value=["other", "mihomo", "custom"]),
+        ):
+            self.assertEqual(
+                c.controllers(), (["custom", "mihomo"], {("127.0.0.1", 9097): ""})
+            )
+        with (
+            patch.object(c, "HTTPConnection") as mock,
+            patch.object(c, "verified", return_value=False),
+        ):
+            with self.assertRaises(PermissionError):
+                c.read_http(("127.0.0.1", 9097), "test")
+            mock.return_value.request.assert_not_called()
+
+    def test_short_connection(self):
+        import exit_ip as ip
+        import time
+        from unittest.mock import Mock
+
+        tab = Mock()
+        page = tab.context.new_page.return_value
+
+        def visit(url, **kwargs):
+            if "amazon.fr" in url:
+                time.sleep(0.32)
+            return Mock(status=200, url=url, text=Mock(return_value="1.1.1.1"))
+
+        page.goto.side_effect = visit
+        samples = iter([{}, {"www.amazon.fr": {("Paris",)}}])
+        with patch.object(
+            ip,
+            "routes",
+            side_effect=lambda hosts: next(samples, {"api.ipify.org": {("Paris",)}}),
+        ):
+            result = ip.measure(tab, "fr", True)
+        self.assertEqual(result["node"], "Paris")
+        self.assertEqual(result["state"], "同线路参考")
+        self.assertEqual(page.goto.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -50,7 +50,7 @@ class App(QWidget):
         super().__init__()
         self.setObjectName("root")
         self.setWindowIcon(QIcon(mark()))
-        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.6")
+        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.6.1")
         size = self.screen().availableGeometry()
         self.resize(min(size.width() - 48, 1220), min(size.height() - 60, 840))
         self.setMinimumSize(945, 580)
@@ -109,7 +109,7 @@ class App(QWidget):
         logo.setPixmap(mark())
         nav.addWidget(logo)
         nav.addWidget(label("Parcel", "brand"))
-        nav.addWidget(label("V7.6", "version"))
+        nav.addWidget(label("V7.6.1", "version"))
         nav.addSpacing(36)
         self.nav = QButtonGroup(self)
         for i, (t, ic) in enumerate(
@@ -511,19 +511,31 @@ class App(QWidget):
     def display_ip(self, info):
         node = info.get("node", "未获取")
         node_line = "亚马逊节点  " + node
-        details = "，".join(info.get("chains", [])) or "未读取到 Clash 链路"
+        reason = info.get("reason", "")
+        if reason and node == "未获取":
+            node_line += " · " + reason
+        details = "，".join(info.get("chains", []))
+        if reason:
+            details += " " + reason
         when = info.get("time", "")
         if info["ip"]:
             label_ip = "出口 IP" if info["state"] == "同线路参考" else "检测站 IP"
             line = f"{label_ip}  {info['ip']}  ·  {info['state']}  ·  {when}"
-            note = f"{info['source']} 返回的公网 IP，仅供参考，无法确认亚马逊收到的 IP。"
+            note = (
+                f"{info['source']} 返回的公网 IP，仅供参考，无法确认亚马逊收到的 IP。"
+            )
         else:
             line = f"出口 IP · {info['state']}  {when}"
             note = "可稍后重试"
-        short = self.tip.fontMetrics().elidedText(node_line, Qt.ElideRight, max(250, self.tip.width()-6))
+        short = self.tip.fontMetrics().elidedText(
+            node_line, Qt.ElideRight, max(250, self.tip.width() - 6)
+        )
         self.tip.setText(short + "\n" + line)
         self.tip.setToolTip(f"{info.get('host', '')}  {details}\n{line}\n{note}")
-        self.log(f"{node_line}  ·  {line}  {info.get('source', '')}")
+        self.log(
+            f"{node_line}  ·  {line}  {info.get('source', '')}"
+            + (f" · {reason}" if reason and node != "未获取" else "")
+        )
 
     def extension_menu(self):
         if self.busy or self.profile.currentData() not in chrome.ISOLATED:

@@ -3,7 +3,8 @@
 import io
 import ipaddress
 import json
-import os
+import ntpath
+import clash_local
 import threading
 import time
 from contextlib import suppress
@@ -23,31 +24,43 @@ def parse_ip(value):
 
 
 def filtered(routes, hosts):
+    if not isinstance(routes, dict) or "connections" not in routes:
+        raise ValueError()
     out = {h: set() for h in hosts}
     for row in routes.get("connections") or []:
         meta = row.get("metadata", {})
-        host = (meta.get("host") or meta.get("sniffHost") or "").lower().rstrip(".")
-        if host not in out or (meta.get("process") or "").lower() not in (
+        host = next(
+            (
+                h
+                for key in ("host", "sniffHost")
+                if (h := str(meta.get(key) or "").lower().split(":")[0].rstrip("."))
+                in out
+            ),
+            None,
+        )
+        if host not in out or ntpath.basename(
+            meta.get("process") or ""
+        ).lower() not in (
             "",
             "chrome",
             "chrome.exe",
         ):
             continue
         chain = tuple(row.get("chains") or [])
-        if chain and all(isinstance(s, str) and s.strip() for s in chain):
+        if (
+            isinstance(row.get("chains"), list)
+            and chain
+            and all(isinstance(s, str) and s.strip() for s in chain)
+        ):
             out[host].add(chain)
     return out
 
 
-def _read_pipe(hosts):
+def _read_pipe(name):
     import win32file, win32pipe
 
-    prefix = "\\\\.\\pipe\\"
-    pipes = [x for x in os.listdir(prefix) if x.startswith("verge-mihomo-sidecar-")]
-    if len(pipes) != 1:
-        return {}
     handle = win32file.CreateFile(
-        prefix + pipes[0], 0xC0000000, 0, None, 3, 0x100000, None
+        clash_local.PREFIX + name, 0xC0000000, 0, None, 3, 0x100000, None
     )
     try:
         win32file.WriteFile(
@@ -77,28 +90,74 @@ def _read_pipe(hosts):
     with HTTPResponse(Stream()) as response:
         response.begin()
         if response.status == 200:
-            return filtered(json.loads(response.read()), hosts)
-    return {}
+            return json.loads(response.read())
+        raise ValueError()
+
+
+class Snapshot(dict):
+    reason = ""
+    via = ""
 
 
 def routes(hosts):
-    # The controller is optional. Never delay collection on a broken local pipe.
+    out = Snapshot()
     if not _LOCK.acquire(False):
-        return {}
-    out = {}
+        out.reason = "Clash 接口忙"
+        return out
 
     def worker():
         try:
-            out.update(_read_pipe(hosts))
+            names, ports = clash_local.controllers()
+            errors = []
+            candidates = [("命名管道", _read_pipe, (name,)) for name in names[:4]]
+            candidates.extend(
+                ("本机 HTTP", clash_local.read_http, item) for item in ports.items()
+            )
+            for via, read, args in candidates:
+                try:
+                    data = filtered(read(*args), hosts)
+                    out.via = via
+                    for host, chains in data.items():
+                        out.setdefault(host, set()).update(chains)
+                    if data.get(hosts[0]):
+                        break
+                except PermissionError as exc:
+                    errors.append(
+                        "控制接口认证失败"
+                        if str(exc) == "auth"
+                        else "无法确认控制进程或权限不足"
+                    )
+                except Exception as exc:
+                    errors.append(
+                        "接口拒绝访问"
+                        if getattr(exc, "winerror", 0) == 5
+                        else "控制接口无响应或格式不兼容"
+                    )
+            if not out.via:
+                out.reason = errors[0] if errors else "未发现 Clash 控制接口"
         except Exception:
-            pass
+            out.reason = "读取 Clash 接口配置失败"
         finally:
             _LOCK.release()
 
     th = threading.Thread(target=worker, daemon=True)
     th.start()
-    th.join(1.1)
-    return out.copy() if not th.is_alive() else {}
+    th.join(1.5)
+    if th.is_alive():
+        timeout = Snapshot()
+        timeout.reason = "读取 Clash 超时"
+        return timeout
+    return out
+
+
+def watch(hosts, done, samples):
+    # Observe short-lived connections during navigation without reloading Amazon.
+    for _ in range(24):
+        if done.is_set():
+            break
+        samples.append(routes(hosts))
+        if done.wait(0.22):
+            break
 
 
 def assessment(amazon, probe):
@@ -128,16 +187,36 @@ def measure(tab, site, standalone=False, stop=None):
         "time": time.strftime("%H:%M:%S"),
         "host": host,
     }
+    samples = []
+    done = threading.Event()
+    watcher = None
     amazon = set()
+
+    def observe():
+        info = routes(hosts)
+        samples.append(info)
+        for sample in samples:
+            amazon.update(sample.get(host, set()))
+        return info
+
     page = None
     try:
         page = tab.context.new_page()
         if standalone:
+            watcher = threading.Thread(
+                target=watch, args=(hosts, done, samples), daemon=True
+            )
+            watcher.start()
             with suppress(Exception):
                 page.goto(
                     "https://" + host + "/robots.txt", wait_until="commit", timeout=5000
                 )
-        amazon.update(routes(hosts).get(host, set()))
+        observe()
+        if not standalone and not amazon:
+            watcher = threading.Thread(
+                target=watch, args=(hosts, done, samples), daemon=True
+            )
+            watcher.start()
         for source in PROBES:
             if stop is not None and stop.is_set():
                 break
@@ -155,9 +234,16 @@ def measure(tab, site, standalone=False, stop=None):
                 ):
                     continue
                 ip = parse_ip(resp.text())
-                info = routes(hosts)
-                amazon.update(info.get(host, set()))
-                state = assessment(amazon, info.get(source, set()))
+                observe()
+                if watcher and (not amazon or not any(x.get(source) for x in samples)):
+                    if stop is None:
+                        time.sleep(0.28)
+                    else:
+                        stop.wait(0.28)
+                    observe()
+                state = assessment(
+                    amazon, set().union(*(x.get(source, set()) for x in samples))
+                )
                 if (
                     not result["ip"]
                     or state == "同线路参考"
@@ -176,11 +262,35 @@ def measure(tab, site, standalone=False, stop=None):
     except Exception:
         pass
     finally:
+        done.set()
+        if watcher:
+            watcher.join(0.35)
         if page is not None:
             with suppress(Exception):
                 page.close()
-    if len(amazon) > 1 and result["ip"]:
-        result["state"] = "线路未核实"
+    records = list(samples)
+    for sample in records:
+        amazon.update(sample.get(host, set()))
+    probes = set().union(*(x.get(result["source"], set()) for x in records))
+    if result["ip"]:
+        result["state"] = assessment(amazon, probes)
+    if not any(records):
+        result["reason"] = next(
+            (
+                x.reason
+                for x in records
+                if getattr(x, "reason", "") and x.reason != "Clash 接口忙"
+            ),
+            "未读取到 Clash 连接",
+        )
+    elif not amazon:
+        result["reason"] = "已连接 Clash，未捕获亚马逊连接"
+    elif len(amazon) > 1 or len(probes) > 1:
+        result["reason"] = "检测期间出现多条链路"
+    elif not probes:
+        result["reason"] = "未捕获检测站连接"
+    else:
+        result["reason"] = ""
     result["node"] = node_name(amazon)
     result["chains"] = [" → ".join(reversed(c)) for c in sorted(amazon)]
     return result

@@ -7,7 +7,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 base = Path(__file__).resolve().parent
 root = base / "dist/ParcelV7"
-archive = base / "dist/ParcelV7.6-Windows-x64.zip"
+archive = base / "dist/ParcelV7.6.1-Windows-x64.zip"
 required = [
     "ParcelV7.exe",
     "_internal/playwright/driver/node.exe",
@@ -49,7 +49,7 @@ with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=6) as z:
         Path(sys.base_prefix) / "LICENSE.txt", "ParcelV7/_internal/licenses/Python.txt"
     )
     versions = []
-    for name in "PySide6-Essentials shiboken6 pywin32 playwright openpyxl et-xmlfile tzdata scrapling lxml greenlet cssselect msgspec frostwork tld w3lib pyee typing-extensions PyInstaller".split():
+    for name in "PySide6-Essentials shiboken6 pywin32 playwright openpyxl et-xmlfile tzdata scrapling lxml greenlet cssselect msgspec frostwork tld w3lib pyee typing-extensions PyInstaller psutil PyYAML".split():
         d = md.distribution(name)
         versions.append(name + " " + d.version)
         for idx, f in enumerate(d.files or ()):
