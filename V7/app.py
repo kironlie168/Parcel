@@ -50,7 +50,7 @@ class App(QWidget):
         super().__init__()
         self.setObjectName("root")
         self.setWindowIcon(QIcon(mark()))
-        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.6.1")
+        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.6.2")
         size = self.screen().availableGeometry()
         self.resize(min(size.width() - 48, 1220), min(size.height() - 60, 840))
         self.setMinimumSize(945, 580)
@@ -109,7 +109,7 @@ class App(QWidget):
         logo.setPixmap(mark())
         nav.addWidget(logo)
         nav.addWidget(label("Parcel", "brand"))
-        nav.addWidget(label("V7.6.1", "version"))
+        nav.addWidget(label("V7.6.2", "version"))
         nav.addSpacing(36)
         self.nav = QButtonGroup(self)
         for i, (t, ic) in enumerate(

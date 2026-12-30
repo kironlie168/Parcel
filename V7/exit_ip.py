@@ -190,6 +190,7 @@ def measure(tab, site, standalone=False, stop=None):
     samples = []
     done = threading.Event()
     watcher = None
+    navigation = ""
     amazon = set()
 
     def observe():
@@ -207,9 +208,28 @@ def measure(tab, site, standalone=False, stop=None):
                 target=watch, args=(hosts, done, samples), daemon=True
             )
             watcher.start()
-            with suppress(Exception):
-                page.goto(
-                    "https://" + host + "/robots.txt", wait_until="commit", timeout=5000
+            # A repeated robots.txt navigation can come entirely from Chrome's disk cache.
+            # Only the temporary diagnostic tab should bypass it.
+            url = "https://" + host + "/robots.txt"
+            try:
+                session = tab.context.new_cdp_session(page)
+                session.send("Network.enable")
+                session.send("Network.setCacheDisabled", {"cacheDisabled": True})
+            except Exception:
+                url += "?parcel=" + uuid4().hex
+            try:
+                response = page.goto(url, wait_until="commit", timeout=8000)
+                if not response:
+                    navigation = "亚马逊检测页无响应"
+                elif urlsplit(response.url).hostname != host:
+                    navigation = "亚马逊检测页已重定向"
+                else:
+                    navigation = f"亚马逊检测页 HTTP {response.status}"
+            except Exception as exc:
+                navigation = (
+                    "亚马逊检测页超时"
+                    if "timeout" in type(exc).__name__.lower()
+                    else "亚马逊检测页访问失败"
                 )
         observe()
         if not standalone and not amazon:
@@ -284,7 +304,7 @@ def measure(tab, site, standalone=False, stop=None):
             "未读取到 Clash 连接",
         )
     elif not amazon:
-        result["reason"] = "已连接 Clash，未捕获亚马逊连接"
+        result["reason"] = (navigation or "已连接 Clash") + "，未捕获亚马逊连接"
     elif len(amazon) > 1 or len(probes) > 1:
         result["reason"] = "检测期间出现多条链路"
     elif not probes:

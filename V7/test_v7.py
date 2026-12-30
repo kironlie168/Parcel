@@ -1181,6 +1181,30 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result["node"], "Paris")
         self.assertEqual(result["state"], "同线路参考")
         self.assertEqual(page.goto.call_count, 2)
+        tab.context.new_cdp_session.assert_called_once_with(page)
+        tab.context.new_cdp_session.return_value.send.assert_any_call(
+            "Network.setCacheDisabled", {"cacheDisabled": True}
+        )
+
+    def test_no_amazon_route(self):
+        import exit_ip as ip
+        from unittest.mock import Mock
+
+        tab = Mock()
+        page = tab.context.new_page.return_value
+        page.goto.side_effect = [
+            TimeoutError(),
+            Mock(
+                status=200,
+                url="https://api.ipify.org/",
+                text=Mock(return_value="1.1.1.1"),
+            ),
+        ]
+        with patch.object(ip, "routes", return_value={"api.ipify.org": {("test",)}}):
+            result = ip.measure(tab, "fr", True)
+        self.assertIn("超时", result["reason"])
+        self.assertEqual(result["node"], "未获取")
+        self.assertEqual(result["ip"], "1.1.1.1")
 
 
 if __name__ == "__main__":
