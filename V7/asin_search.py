@@ -146,6 +146,58 @@ class Paused(Exception):
     pass
 
 
+MIN_SAMPLE = 10
+
+
+def confirmed(row):
+    return row.get("mode") in ("AMZ", "FBA", "FBM") and not row.get("conflict")
+
+
+def coverage(items):
+    return sum(confirmed(row) for row in items.values())
+
+
+def extra_seconds(items):
+    n = len(items)
+    if n < MIN_SAMPLE:
+        return 0
+    score = 100 * coverage(items)
+    return (
+        0
+        if score >= 80 * n
+        else 5
+        if score >= 50 * n
+        else 10
+        if score >= 20 * n
+        else 30
+    )
+
+
+def reconcile(first, second):
+    # Keep observations tied to the same ASIN, never combine separate offers.
+    doc, old = first
+    new_doc, new = second
+    if not new:
+        return first
+    combined = old.copy()
+    for a, row in new.items():
+        prev = old.get(a)
+        if prev is None:
+            combined[a] = row
+        elif (
+            prev.get("conflict")
+            or row.get("conflict")
+            or (prev["mode"] and row["mode"] and prev["mode"] != row["mode"])
+        ):
+            combined[a] = dict(row, conflict=True)
+        else:
+            best = row if confirmed(row) or not confirmed(prev) else prev
+            combined[a] = dict(
+                best, stock=prev["stock"] if BAD.search(prev["stock"]) else row["stock"]
+            )
+    return new_doc, combined
+
+
 def scan(tab, doc, cfg, log, stop):
     from engine import ASIN, verify
 
@@ -187,10 +239,33 @@ def scan(tab, doc, cfg, log, stop):
     while not matched and time.monotonic() - start < 12:
         wait(1)
         doc = sample()
+    adaptive = cfg.get("adaptive_delivery", True) and len(items) >= MIN_SAMPLE
+
+    def settle():
+        if not adaptive:
+            wait(2.7)
+            return sample()
+        # Poll only the visible extension widgets. Parse the full DOM once per stop.
+        for delay in (1.2, 0.9, 1.0, 1.4):
+            wait(delay)
+            ready = tab.evaluate(
+                """s=>{
+                const visible=[...document.querySelectorAll(s)].filter(el=>{
+                    const r=el.getBoundingClientRect();
+                    return r.top<innerHeight && r.bottom>0;
+                });
+                const count=visible.filter(el=>[...el.querySelectorAll('.quick-view-ext .offers-button')].some(b=>
+                    [b.title,b.getAttribute('aria-label'),b.textContent].some(v=>v && /(?:^|[:：] *)(AMZ|FBA|FBM)$/i.test(v.trim())))).length;
+                return visible.length>0 && count*5>=visible.length*4;
+            }""",
+                SEL,
+            )
+            if ready is True:
+                break
+        return sample()
+
     if matched:
-        # The plugin can render the ASIN before populating the card.
-        wait(2.7)
-        doc = sample()
+        doc = settle()
     visited = set()
     for _ in range(len(items) + 1):
         if stop.is_set():
@@ -202,8 +277,7 @@ def scan(tab, doc, cfg, log, stop):
         if idx < 0 or idx in visited:
             break
         visited.add(idx)
-        wait(2.7)
-        doc = sample()
+        doc = settle()
         if len(visited) % 3 == 0:
             log(f"搜索页 · 累计匹配卖家精灵卡片 {len(matched)} 张")
     # Cards are virtualized. Allow late updates without requiring full coverage.
@@ -216,6 +290,35 @@ def scan(tab, doc, cfg, log, stop):
     if not matched:
         raise PluginUnavailable(
             "未匹配到卖家精灵商品卡片，请核对工作区、插件登录和站点权限。本页保留待处理。"
+        )
+    if adaptive:
+        seconds = extra_seconds(items)
+        if seconds:
+            log(
+                f"配送复查 · 已确认 {coverage(items)}/{len(items)}，本页额外等待最多 {seconds} 秒"
+            )
+            if seconds == 5:
+                wait(5)
+                doc = sample()
+            else:
+                # Revisit unresolved cards in reverse order to trigger lazy rendering.
+                targets = [a for a, x in items.items() if not confirmed(x)][::-1]
+                steps = seconds // 2
+                for step in range(steps):
+                    if not extra_seconds(items):
+                        break
+                    a = targets[step * len(targets) // steps]
+                    tab.evaluate(
+                        """([s,a])=>{
+                        const card=[...document.querySelectorAll(s)].find(el=>el.dataset.asin===a);
+                        if(card)card.scrollIntoView({block:'center',behavior:'instant'});
+                    }""",
+                        [SEL, a],
+                    )
+                    wait(2)
+                    doc = sample()
+        log(
+            f"配送识别 · 已确认 {coverage(items)}/{len(items)}（{coverage(items) / len(items):.0%}）"
         )
     return doc, items
 

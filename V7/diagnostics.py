@@ -31,7 +31,11 @@ def run(App, q):
             def test_visit(url):
                 counter.append(url)
                 if len(counter) < 3:
-                    raise e.TemporaryFailure("test")
+                    from playwright.sync_api import Error
+
+                    raise Error(
+                        "Page.goto: net::ERR_FAILED at https://www.amazon.fr/s?page=2"
+                    )
                 return "ok"
 
             try:
@@ -50,6 +54,17 @@ def run(App, q):
             finally:
                 e.browser = original_browser
                 e.RETRY_DELAYS = original_delays
+            assert e.ServiceUnavailable("240").delay == 240
+            results.append("OK   HTTP 503 等待时间")
+            assert a.cfg["adaptive_delivery"]
+            for n, seconds in [(0, 30), (2, 10), (5, 5), (8, 0)]:
+                assert (
+                    e.lean.extra_seconds(
+                        {i: {"mode": "FBM" if i < n else ""} for i in range(10)}
+                    )
+                    == seconds
+                )
+            results.append("OK   配送动态等待及复查阈值")
             a.edit.setPlainText("robot piscine")
             assert a.add()
             a.close()

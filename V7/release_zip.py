@@ -7,7 +7,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 base = Path(__file__).resolve().parent
 root = base / "dist/ParcelV7"
-archive = base / "dist/ParcelV7.3-Windows-x64.zip"
+archive = base / "dist/ParcelV7.4-Windows-x64.zip"
 required = [
     "ParcelV7.exe",
     "_internal/playwright/driver/node.exe",

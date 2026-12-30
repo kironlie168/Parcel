@@ -292,6 +292,10 @@ class SiteNotice(ValueError):
 def verify(p, url, status, cfg, local=True):
     if status != 200:
         raise ValueError(f"HTTP {status}，停止访问，未重试")
+    check_access(p, url, cfg, local)
+
+
+def check_access(p, url, cfg, local):
     if urlsplit(url).netloc != "www.amazon." + cfg["site"]:
         raise ValueError("跳转到其他站点，已停止")
     title = txt(p, "title")
@@ -439,6 +443,20 @@ def save(c, t, p, cfg):
                 item["title"] = (
                     f"第 {num} 页 · 识别 {len(items)}，新增 {added} · {summary}"
                 )
+            if (
+                light
+                and cfg.get("seller_assist", True)
+                and cfg.get("adaptive_delivery", True)
+                and len(items) >= lean.MIN_SAMPLE
+            ):
+                known = lean.coverage(items)
+                item["delivery_known"] = known
+                item["delivery_total"] = len(items)
+                item["title"] = (
+                    f"第 {num} 页 · 配送确认 {known}/{len(items)} · 新增 {added} · {summary}"
+                )
+                if known * 2 < len(items):
+                    state = "待复查"
             item["paging"] = paging
             if num > 1:
                 previous = json.loads(t["payload"] or "{}").get("path")
@@ -458,10 +476,43 @@ def save(c, t, p, cfg):
     return state, item
 
 
+class ServiceUnavailable(TemporaryFailure):
+    def __init__(self, retry_after):
+        from email.utils import parsedate_to_datetime
+        import math
+
+        self.delay = 0
+        raw = (retry_after or "").strip()
+        try:
+            if raw.isascii() and raw.isdigit():
+                self.delay = int(raw) if len(raw) < 10 else 86400
+            elif raw:
+                self.delay = max(
+                    0, math.ceil(parsedate_to_datetime(raw).timestamp() - time.time())
+                )
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+        super().__init__("HTTP 503 · 服务暂不可用")
+
+
+def check_unavailable(tab, response, cfg):
+    doc = Selector(tab.content() or "<html></html>")
+    check_access(doc, tab.url, cfg, local=False)
+    if re.search(
+        r"captcha|robot check|automated access|enter the characters|not a robot|pas un robot|saisissez les caractères|access denied|too many requests|rate limit|accès refusé|api-services-support@amazon",
+        doc.get_all_text(separator=" "),
+        re.I,
+    ):
+        raise SiteNotice("HTTP 503 · 站点要求验证或限制访问，请人工检查")
+    raise ServiceUnavailable(response.headers.get("retry-after"))
+
+
 def fetch(tab, url, cfg, home=False):
     response = tab.goto(url, wait_until="domcontentloaded", timeout=40000)
     if not response:
         raise TemporaryFailure("未收到网页响应")
+    if response.status == 503:
+        check_unavailable(tab, response, cfg)
     if response.status in (408, 500, 502, 504):
         raise TemporaryFailure(f"HTTP {response.status}")
     if response.status != 200:
@@ -814,7 +865,7 @@ def recovery_kind(exc):
         ):
             return "restart"
         if re.search(
-            "net::err_(?:connection_reset|connection_closed|connection_refused|connection_timed_out|network_changed|name_not_resolved|internet_disconnected|timed_out|empty_response|http2_protocol_error)|execution context was destroyed|page is navigating",
+            r"net::err_(?:failed|connection_reset|connection_closed|connection_refused|connection_timed_out|network_changed|name_not_resolved|internet_disconnected|timed_out|empty_response|http2_protocol_error)\b|execution context was destroyed|page is navigating",
             message,
         ):
             return "retry"
@@ -873,17 +924,31 @@ class CollectorSession:
                     .replace("本页保留待处理。", "")[:105]
                     or type(exc).__name__
                 )
+                if isinstance(exc, ServiceUnavailable) and (
+                    attempt == len(RETRY_DELAYS) or exc.delay > 3600
+                ):
+                    raise ValueError(
+                        f"HTTP 503 · 服务持续不可用或等待过长，当前页保留待处理。服务端要求等待 {exc.delay} 秒"
+                        if exc.delay
+                        else "HTTP 503 · 服务持续不可用，当前页保留待处理"
+                    ) from exc
                 if attempt == len(RETRY_DELAYS):
                     if self.visit is None or kind == "restart":
                         raise ValueError(
                             "工作区恢复失败，当前任务保留待处理 · " + reason
                         ) from exc
                     raise TemporaryFailure(reason) from exc
-                restart = self.visit is None or kind == "restart" or attempt == 1
+                restart = (
+                    self.visit is None
+                    or kind == "restart"
+                    or (attempt == 1 and not isinstance(exc, ServiceUnavailable))
+                )
                 if restart:
                     self.stack.close()
                     self.visit = None
                 delay = max(interval, RETRY_DELAYS[attempt])
+                if isinstance(exc, ServiceUnavailable):
+                    delay = max(delay, exc.delay, (60, 180, 600)[attempt])
                 action = "重启独立 Chrome 并重试" if restart else "重试当前页"
                 self.log(
                     f"自动恢复 · {reason} · {delay} 秒后{action}（{attempt + 1}/{len(RETRY_DELAYS)}）"
@@ -958,6 +1023,9 @@ def run(cfg, stop, log):
         with ExitStack() as stack:
             session = CollectorSession(stack, cfg, base, stop, log)
             failures = 0
+            weak_pages = 0
+            assisted = light and cfg.get("seller_assist", True)
+            adaptive = assisted and cfg.get("adaptive_delivery", True)
             missing = 0
             limit = cfg["limit"]
             if limit < 0:
@@ -984,13 +1052,37 @@ def run(cfg, stop, log):
                 page_info = f" · 搜索第 {t['page']} 页" if t["kind"] == "搜索" else ""
                 log(f"{progress}  {t['kind']}  {key}{page_info}")
                 try:
+                    if adaptive and session.enabled and weak_pages >= 3:
+                        log(
+                            "连续 3 页配送识别率低于 20%，正在重启独立 Chrome 并核对插件"
+                        )
+                        stack.close()
+                        session.visit = None
+                        weak_pages = 0
+                        status = seller_status(cfg)
+                        if not status.startswith("已安装"):
+                            raise ValueError(
+                                f"卖家精灵{status}，请检查独立工作区，当前页保留待处理"
+                            )
+                        log("卖家精灵" + status)
                     page = session.read(url)
+                    if (
+                        adaptive
+                        and session.enabled
+                        and lean.extra_seconds(page[1]) == 30
+                    ):
+                        log("配送复查 · 识别率仍低于 20%，重新加载当前页一次")
+                        page = lean.reconcile(page, session.read(url))
+                        log(
+                            f"配送复查 · 合并后确认 {lean.coverage(page[1])}/{len(page[1])}"
+                        )
                 except lean.Paused:
                     return "已暂停，本页保留待处理"
                 except TemporaryFailure as exc:
                     if not session.enabled:
                         raise
                     failures += 1
+                    weak_pages = 0
                     if failures >= 3:
                         raise ValueError(
                             "连续 3 项重试失败，已停止。当前任务保留待处理，前两项可在待复查中重新排队。"
@@ -1002,7 +1094,15 @@ def run(cfg, stop, log):
                 log(s + "  " + (item.get("title") or key)[:75])
                 if item.get("paging"):
                     log("翻页 · " + item["paging"])
-                if s in ("无结果", "待复查"):
+                if adaptive:
+                    weak_pages = (
+                        weak_pages + 1 if lean.extra_seconds(page[1]) == 30 else 0
+                    )
+                if s == "待复查" and "delivery_known" in item:
+                    log(
+                        f"配送提示 · {key} 第 {t['page']} 页不足 50%，已保留合格 ASIN，可筛选待复查重新排队"
+                    )
+                elif s in ("无结果", "待复查"):
                     missing = 0
                     continue
                 if auto and not failed:

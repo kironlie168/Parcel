@@ -325,6 +325,138 @@ class TestV7(unittest.TestCase):
                 ["待复查", "已搜索", "待复查", "待复查", "待处理"],
             )
 
+    def test_503_wait(self):
+        from unittest.mock import Mock
+        from playwright.sync_api import TimeoutError as PWTimeout
+        from email.utils import formatdate
+
+        url = "https://www.amazon.fr/s?page=2"
+        tab = Mock(url=url)
+        tab.goto.return_value.status = 503
+        tab.goto.return_value.headers = {"retry-after": "240"}
+        tab.content.return_value = "<html><title>Service Unavailable</title></html>"
+        with self.assertRaises(e.ServiceUnavailable) as caught:
+            e.fetch(tab, url, CFG)
+        self.assertEqual(caught.exception.delay, 240)
+        with patch.object(e.time, "time", return_value=1000):
+            self.assertEqual(
+                e.ServiceUnavailable(formatdate(1300, usegmt=True)).delay, 300
+            )
+        stop = Mock()
+        stop.wait.return_value = stop.is_set.return_value = False
+        visit = Mock(side_effect=[PWTimeout("40000ms"), caught.exception, "ok"])
+        with (
+            patch.object(e, "browser", return_value=nullcontext(visit)) as factory,
+            e.ExitStack() as stack,
+        ):
+            session = e.CollectorSession(stack, dict(CFG, interval=15), "", stop, print)
+            self.assertEqual(session.read(url), "ok")
+            factory.assert_called_once()
+            stop.wait.assert_any_call(15)
+            stop.wait.assert_any_call(240)
+        for body in (
+            "<title>Robot Check</title>",
+            "<p>automated access</p>",
+            '<form action="/errors/validateCaptcha"></form>',
+        ):
+            tab.content.return_value = body
+            with self.assertRaises(e.SiteNotice):
+                e.fetch(tab, url, CFG)
+        for status in (403, 429):
+            tab.goto.return_value.status = status
+            with self.assertRaises(ValueError) as exc:
+                e.fetch(tab, url, CFG)
+            self.assertIsNone(e.recovery_kind(exc.exception))
+
+    def test_503_exhaustion(self):
+        from unittest.mock import Mock
+
+        stop = Mock()
+        stop.wait.return_value = stop.is_set.return_value = False
+        with closing(e.database()) as db, db:
+            e.push(db, AREA, "搜索", ["one", "two"])
+        visit = Mock(side_effect=e.ServiceUnavailable(None))
+        with (
+            patch.object(e, "browser", return_value=nullcontext(visit)),
+            self.assertRaisesRegex(ValueError, "服务持续不可用"),
+        ):
+            e.run(CFG, stop, lambda _: None)
+        self.assertEqual(visit.call_count, 4)
+        for wait in (60, 180, 600):
+            stop.wait.assert_any_call(wait)
+        with closing(e.database()) as db:
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where state='待处理'"
+                ).fetchone()[0],
+                2,
+            )
+
+    def test_err_failed_page_two(self):
+        from playwright.sync_api import Error
+
+        self.assertIsNone(e.recovery_kind(Error("net::ERR_BLOCKED_BY_CLIENT")))
+        self.assertIsNone(e.recovery_kind(Error("net::ERR_FAILED_OTHER")))
+        self.assertEqual(
+            e.recovery_kind(Error("net::ERR_FAILED at https://www.amazon.fr/s?page=2")),
+            "retry",
+        )
+        cfg = dict(
+            CFG, mode=e.lean.MODE, seller_assist=False, interval=0, wait=0, limit=2
+        )
+        with closing(e.database(True)) as db, db:
+            e.push(db, AREA, "搜索", ["Edifier convertisseur audio DAC USB"])
+        with sync_playwright() as pw:
+            typ = type(pw.chromium)
+            original = typ.launch_persistent_context
+        visits = []
+        logs = []
+
+        def launch(browser, *args, **kwargs):
+            kwargs["headless"] = True
+            ctx = original(browser, *args, **kwargs)
+
+            def respond(route):
+                u = e.urlsplit(route.request.url)
+                html = HOME
+                if u.path == "/s":
+                    n = int(e.parse_qs(u.query)["page"][0])
+                    visits.append(n)
+                    if n == 2 and visits.count(2) <= 2:
+                        return route.abort("failed")
+                    html = (
+                        SEARCH
+                        + '<a class="s-pagination-next" href="/s?page=2">Next</a>'
+                        if n == 1
+                        else SEARCH.replace(A, "B012345678")
+                    )
+                route.fulfill(status=200, content_type="text/html", body=html)
+
+            ctx.route("**/*", respond)
+            return ctx
+
+        with (
+            patch.object(typ, "launch_persistent_context", launch),
+            patch.object(e, "RETRY_DELAYS", (0, 0, 0)),
+        ):
+            self.assertIn("上限", e.run(cfg, threading.Event(), logs.append))
+        self.assertEqual(visits, [1, 2, 2, 2])
+        self.assertEqual(sum("ERR_FAILED" in line for line in logs), 2)
+        self.assertTrue(any("重启独立 Chrome" in line for line in logs))
+        with closing(e.database(True)) as db:
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where state='已收录'"
+                ).fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where state='已搜索'"
+                ).fetchone()[0],
+                2,
+            )
+
     def test_chrome_restart(self):
         cfg = dict(CFG, mode=e.lean.MODE, seller_assist=False, interval=0, wait=0)
         with closing(e.database(True)) as db, db:
@@ -568,6 +700,145 @@ class TestV7(unittest.TestCase):
         with patch.object(e, "workspace", offline), patch.object(e, "hold_tab"):
             e.preview(CFG, stop, logger)
         self.assertTrue(stop.is_set())
+
+    def test_adaptive_chrome_visible(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(
+                executable_path=str(e.CHROME), headless=True, chromium_sandbox=True
+            )
+            try:
+                tab = browser.new_page(viewport={"width": 1100, "height": 700})
+                body = HOME + "".join(
+                    f'<div style="height:210px" data-component-type="s-search-result" data-asin="B{i:09}"><div class="quick-view-ext"><span class="font-weight-b">B{i:09}</span><span class="offers-button"></span></div></div>'
+                    for i in range(12)
+                )
+                tab.route(
+                    "**/*",
+                    lambda route: route.fulfill(content_type="text/html", body=body),
+                )
+                tab.goto("https://www.amazon.fr/s?k=offline")
+                waits = []
+
+                class Clock:
+                    def wait(self, seconds):
+                        waits.append(seconds)
+                        if len(waits) == 2:
+                            tab.evaluate(
+                                """()=>document.querySelectorAll('.offers-button').forEach((b,i)=>{if(i<11)b.textContent='FBA'})"""
+                            )
+                        return False
+
+                    def is_set(self):
+                        return False
+
+                _, items = e.lean.scan(
+                    tab, e.Selector(tab.content()), CFG, lambda _: None, Clock()
+                )
+                self.assertEqual(e.lean.coverage(items), 11)
+                self.assertEqual(waits[:3], [1.2, 0.9, 1.2])
+                self.assertGreater(tab.evaluate("window.scrollY"), 0)
+            finally:
+                browser.close()
+
+    def test_adaptive_timing(self):
+        from unittest.mock import Mock
+
+        def html(n):
+            return HOME + "".join(
+                f'<div data-component-type="s-search-result" data-asin="B{i:09}"><div class="quick-view-ext"><span class="font-weight-b">B{i:09}</span><span class="offers-button">{("FBA" if i < n else "")}</span></div></div>'
+                for i in range(10)
+            )
+
+        for n, extra in [(8, 0), (5, 5), (2, 10), (1, 30)]:
+            tab = Mock(url="https://www.amazon.fr/s?k=x")
+            tab.content.return_value = html(n)
+            tab.evaluate.side_effect = lambda script, *args: (
+                n >= 8 if "const visible" in script else -1
+            )
+            stop = Mock()
+            stop.wait.return_value = stop.is_set.return_value = False
+            _, items = e.lean.scan(tab, e.Selector(html(n)), CFG, lambda _: None, stop)
+            self.assertEqual(e.lean.coverage(items), n)
+            self.assertAlmostEqual(
+                sum(x.args[0] for x in stop.wait.call_args_list),
+                (1.2 if n >= 8 else 4.5) + 2 + extra,
+            )
+        tab.content.side_effect = [html(1), html(1), html(9)]
+        _, items = e.lean.scan(tab, e.Selector(html(1)), CFG, lambda _: None, stop)
+        self.assertEqual(e.lean.coverage(items), 9)
+        self.assertEqual(e.lean.extra_seconds(dict(list(items.items())[:4])), 0)
+        self.assertFalse(e.lean.confirmed(dict(mode="AMZ", conflict=True)))
+
+    def test_low_delivery_restart(self):
+        from unittest.mock import Mock
+
+        cfg = dict(CFG, mode=e.lean.MODE, limit=4, interval=0, days=0, pages=0)
+        with closing(e.database(True)) as db, db:
+            e.push(db, AREA, "搜索", ["one", "two"])
+
+        def result(n, page):
+            doc = e.Selector(
+                SEARCH
+                + (
+                    f'<a class="s-pagination-next" href="/s?page={page + 1}">Next</a>'
+                    if page < 3
+                    else ""
+                )
+            )
+            cards = {
+                f"B{i:09}": dict(
+                    mode="FBA" if i < n else "",
+                    stock="",
+                    title="item",
+                    price=3000,
+                    conflict=False,
+                )
+                for i in range(10)
+            }
+            return doc, cards
+
+        visit = Mock(
+            side_effect=[result(1, i) for i in (1, 1, 2, 2, 3, 3)] + [result(8, 1)]
+        )
+        notes = []
+        with (
+            patch.object(
+                e, "browser", side_effect=lambda *args: nullcontext(visit)
+            ) as opened,
+            patch.object(e, "seller_status", return_value="已安装 5") as status,
+        ):
+            e.run(cfg, threading.Event(), notes.append)
+        self.assertEqual(
+            (visit.call_count, opened.call_count, status.call_count), (7, 2, 2)
+        )
+        with closing(e.database(True)) as db:
+            self.assertEqual(
+                [
+                    r[0]
+                    for r in db.execute(
+                        "select state from tasks where kind='搜索' and key='one' order by page"
+                    )
+                ],
+                ["待复查"] * 3,
+            )
+            self.assertEqual(
+                db.execute("select count(*) from tasks where state='合格'").fetchone()[
+                    0
+                ],
+                8,
+            )
+            self.assertEqual(
+                db.execute(
+                    "select count(*) from tasks where source='one' and state='合格'"
+                ).fetchone()[0],
+                1,
+            )
+        _, merged = e.lean.reconcile(result(1, 1), result(9, 1))
+        self.assertEqual(e.lean.coverage(merged), 9)
+        _, new = result(9, 1)
+        new["B000000000"]["mode"] = "FBM"
+        _, conflict = e.lean.reconcile(result(1, 1), (None, new))
+        self.assertTrue(conflict["B000000000"]["conflict"])
 
     def test_plugin_without_delivery(self):
         from unittest.mock import Mock

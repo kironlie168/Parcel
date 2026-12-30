@@ -48,6 +48,8 @@ def toggle_assist():
     d = q.activeModalWidget()
     for name in ("free_fr", "bestsellers", "seller_assist", "autoRecover"):
         d.findChild(p.QCheckBox, name).click()
+    adapt = d.findChild(p.QCheckBox, "adaptiveDelivery")
+    assert adapt.isEnabled() == d.findChild(p.QCheckBox, "seller_assist").isChecked()
     assert d.height() < 700
     next(b for b in d.findChildren(p.QPushButton) if b.text() == "保存设置").click()
 

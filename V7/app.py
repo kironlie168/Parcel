@@ -48,7 +48,7 @@ class App(QWidget):
         super().__init__()
         self.setObjectName("root")
         self.setWindowIcon(QIcon(mark()))
-        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.3")
+        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.4")
         size = self.screen().availableGeometry()
         self.resize(min(size.width() - 48, 1220), min(size.height() - 60, 840))
         self.setMinimumSize(945, 580)
@@ -74,6 +74,7 @@ class App(QWidget):
             bestsellers=True,
             seller_assist=True,
             auto_recover=True,
+            adaptive_delivery=True,
         )
         if self.file.exists():
             try:
@@ -105,7 +106,7 @@ class App(QWidget):
         logo.setPixmap(mark())
         nav.addWidget(logo)
         nav.addWidget(label("Parcel", "brand"))
-        nav.addWidget(label("V7.3", "version"))
+        nav.addWidget(label("V7.4", "version"))
         nav.addSpacing(36)
         self.nav = QButtonGroup(self)
         for i, (t, ic) in enumerate(
@@ -910,7 +911,7 @@ class App(QWidget):
         d = QDialog(self)
         d.setWindowTitle("采集设置")
         d.setFixedWidth(480)
-        form = layout(d, pad=22, gap=10)
+        form = layout(d, pad=22, gap=8)
         form.addWidget(label("访问与翻页", "head"))
         controls = {}
         if self.lean_mode():
@@ -950,6 +951,15 @@ class App(QWidget):
                     line.addWidget(assist)
                     status = label("", "sub")
                     line.addWidget(status)
+                    adapt = controls["adaptive_delivery"] = QCheckBox(
+                        "配送识别率偏低时放慢滚动并复查"
+                    )
+                    adapt.setObjectName("adaptiveDelivery")
+                    adapt.setChecked(self.cfg["adaptive_delivery"])
+                    adapt.setToolTip(
+                        "至少 10 件时启用。确认不足 50% 的页可补采。自动刷新及重启还需开启独立 Chrome 自动恢复。"
+                    )
+                    form.addWidget(adapt)
             line = row(form)
             for k, t in group:
                 controls[k] = QLineEdit(str(self.cfg[k]))
@@ -988,6 +998,7 @@ class App(QWidget):
             form.addWidget(tip)
 
             def sync_assist(active):
+                adapt.setEnabled(active)
                 for key in ("low", "high", "days", "exclude"):
                     controls[key].setEnabled(active)
                 state = "已关闭 · 全部去重收录"
