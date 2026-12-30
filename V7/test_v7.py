@@ -578,6 +578,78 @@ class TestV7(unittest.TestCase):
             msg = e.run(dict(CFG, mode=e.lean.MODE, pages=1), threading.Event(), print)
             self.assertIn("超过每词页数上限", msg)
 
+    def test_ip_probe(self):
+        from unittest.mock import Mock
+        import exit_ip as ip
+
+        for value in ["192.168.1.10", "100.123.108.1", "::1", "169.254.4.3", "<html>"]:
+            with self.assertRaises(ValueError):
+                ip.parse_ip(value)
+        tab = Mock()
+        page = tab.context.new_page.return_value
+        page.goto.side_effect = [
+            Mock(status=200, url="https://" + h + "/", text=Mock(return_value=value))
+            for h, value in zip(ip.PROBES, ["8.8.8.8", "1.1.1.1"])
+        ]
+        amazon = {"www.amazon.fr": {("a",)}}
+        with patch.object(
+            ip,
+            "routes",
+            side_effect=[amazon, {ip.PROBES[0]: {("b",)}}, {ip.PROBES[1]: {("a",)}}],
+        ):
+            result = ip.measure(tab, "fr")
+        self.assertEqual(result["state"], "同线路参考")
+        self.assertEqual(result["ip"], "1.1.1.1")
+        page.close.assert_called_once()
+        self.assertEqual(ip.assessment({("a",), ("b",)}, {("b",)}), "线路未核实")
+        self.assertEqual(ip.assessment({("a",)}, {("b",)}), "分流不同")
+        self.assertEqual(ip.assessment(set(), set()), "线路未核实")
+        page.goto.side_effect = TimeoutError()
+        with patch.object(ip, "routes", return_value={}):
+            self.assertEqual(ip.measure(tab, "fr")["state"], "检测失败")
+        self.assertEqual(page.close.call_count, 2)
+
+    def test_amazon_node(self):
+        import exit_ip as ip
+        from unittest.mock import Mock
+
+        self.assertEqual(ip.node_name(set()), "未获取")
+        self.assertEqual(ip.node_name({("DIRECT", "规则")}), "直连 (DIRECT)")
+        self.assertEqual(ip.node_name({("A",), ("B",)}), "多个节点")
+        tab = Mock()
+        page = tab.context.new_page.return_value
+        page.goto.return_value = Mock(status=200, url="https://api.ipify.org/", text=Mock(return_value="8.8.8.8"))
+        routes = {"www.amazon.fr": {("巴黎 01", "自动选择", "代理")}, ip.PROBES[0]: {("B",)}}
+        with patch.object(ip, "routes", return_value=routes):
+            result = ip.measure(tab, "fr")
+            self.assertEqual(result["state"], "分流不同")
+            self.assertEqual(result["node"], "巴黎 01")
+            self.assertEqual(result["chains"], ["代理 → 自动选择 → 巴黎 01"])
+            page.goto.side_effect = TimeoutError()
+            self.assertEqual(ip.measure(tab, "fr")["node"], "巴黎 01")
+
+    def test_ip_schedule(self):
+        from unittest.mock import Mock
+
+        event = threading.Event()
+        stop = threading.Event()
+        cfg = dict(CFG, _ip_request=event, _ip_output=Mock(), auto_ip=False)
+        with patch.object(e.exit_ip, "measure", return_value={}) as probe:
+            e.maybe_ip(None, cfg, stop, True)
+            probe.assert_not_called()
+            event.set()
+            e.maybe_ip(None, cfg, stop)
+            self.assertFalse(event.is_set())
+            cfg["auto_ip"] = True
+            e.maybe_ip(None, cfg, stop)
+            probe.assert_called_once()
+            cfg["_ip_at"] -= 901
+            e.maybe_ip(None, cfg, stop)
+            self.assertEqual(probe.call_count, 2)
+            stop.set()
+            e.maybe_ip(None, cfg, stop, True)
+            self.assertEqual(probe.call_count, 2)
+
     def test_keyword_paging(self):
         from urllib.parse import parse_qs, urlsplit
 

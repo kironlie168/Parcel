@@ -5,6 +5,8 @@ from design import *
 import chrome_users as chrome
 import asin_search as lean
 import pool_sender as pool
+import exit_ip
+from engine import workspace
 from contextlib import closing
 from engine import extension_window, seller_status
 from engine import database, stamp, export, readfile, push, run, preview, DATA, ROOT
@@ -48,7 +50,7 @@ class App(QWidget):
         super().__init__()
         self.setObjectName("root")
         self.setWindowIcon(QIcon(mark()))
-        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.4")
+        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.6")
         size = self.screen().availableGeometry()
         self.resize(min(size.width() - 48, 1220), min(size.height() - 60, 840))
         self.setMinimumSize(945, 580)
@@ -74,6 +76,7 @@ class App(QWidget):
             bestsellers=True,
             seller_assist=True,
             auto_recover=True,
+            auto_ip=True,
             adaptive_delivery=True,
         )
         if self.file.exists():
@@ -106,7 +109,7 @@ class App(QWidget):
         logo.setPixmap(mark())
         nav.addWidget(logo)
         nav.addWidget(label("Parcel", "brand"))
-        nav.addWidget(label("V7.4", "version"))
+        nav.addWidget(label("V7.6", "version"))
         nav.addSpacing(36)
         self.nav = QButtonGroup(self)
         for i, (t, ic) in enumerate(
@@ -118,6 +121,13 @@ class App(QWidget):
             nav.addWidget(w)
         self.nav.button(0).setChecked(True)
         nav.addStretch()
+        self.ip_request = threading.Event()
+        self.ip_running = False
+        self.ip_btn = btn(" 检测出口 IP", self.check_ip, "monitor", "tool")
+        self.ip_btn.setToolTip(
+            "用独立 Chrome 测公网 IP，核对 Clash 线路。采集中点击会在下一次访问时检测。"
+        )
+        nav.addWidget(self.ip_btn)
         nav.addWidget(btn(" 数据目录", lambda: os.startfile(DATA), "folder", "tool"))
         self.settings = btn(" 采集设置", self.options, "filters")
         nav.addWidget(self.settings)
@@ -183,7 +193,7 @@ class App(QWidget):
         tools.addStretch()
         self.addbtn = btn(" 加入队列", self.add, "plus", "dark")
         tools.addWidget(self.addbtn)
-        right = card(pair, 44, pad=(21, 16, 21, 17), gap=8)
+        right = card(pair, 44, pad=(21, 14, 21, 13), gap=6)
         line = row(right)
         line.addWidget(label("采集环境", "head"))
         line.addStretch()
@@ -224,6 +234,8 @@ class App(QWidget):
         )
         field(line, "本轮上限", self.limit, 2)
         self.tip = label("", "sub")
+        self.tip.setTextFormat(Qt.PlainText)
+        self.tip.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         right.addWidget(self.tip)
         self.refresh_users()
         self.profile.currentIndexChanged.connect(self.user_changed)
@@ -359,6 +371,8 @@ class App(QWidget):
         self.find.textChanged.connect(lambda: self.refresh(0))
         self.site.currentIndexChanged.connect(lambda: self.refresh(0))
         self.zip.textChanged.connect(lambda: self.refresh(0))
+        self.zip.textChanged.connect(self.reset_ip)
+        self.site.currentIndexChanged.connect(self.reset_ip)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(200)
@@ -430,15 +444,86 @@ class App(QWidget):
             if k in chrome.ISOLATED
             else "请先选择 V7 独立工作区"
         )
-        self.tip.setText(
-            "打开时核对配送邮编，关闭预览后可开始采集。"
-            if k in chrome.ISOLATED
-            else "请先打开所选用户确认邮编，采集时勿操作前台。"
-        )
+        self.reset_ip()
         if k:
             self.cfg["profile"] = k
             if hasattr(self, "results"):
                 self.persist()
+
+    def reset_ip(self, *args):
+        isolated = self.profile.currentData() in chrome.ISOLATED
+        self.ip_btn.setEnabled(isolated and not self.busy)
+        self.tip.setToolTip("")
+        self.tip.setText(
+            "出口 IP · 未检测    点击顶部「检测出口 IP」"
+            if isolated
+            else "出口 IP 检测仅支持独立 Chrome 工作区。"
+        )
+
+    def attach_ip(self, cfg):
+        if cfg["profile"] not in chrome.ISOLATED:
+            return
+        self.ip_running = True
+        self.tip.setToolTip("")
+        self.ip_btn.setEnabled(True)
+        if not cfg.get("auto_ip", True):
+            self.tip.setText("出口 IP · 自动检测已关闭，可手动检测")
+        if cfg.get("auto_ip", True):
+            self.ip_request.set()
+            self.tip.setText("出口 IP · 等待浏览器连接")
+        cfg["_ip_request"] = self.ip_request
+        cfg["_ip_output"] = self.q.put
+
+    def check_ip(self):
+        if self.profile.currentData() not in chrome.ISOLATED:
+            return
+        if self.busy:
+            if self.ip_running:
+                self.ip_request.set()
+                self.tip.setToolTip("")
+                self.tip.setText("出口 IP · 下一次访问时检测")
+                self.log("已请求出口 IP 检测，等待下一次访问")
+            return
+        if len(self.zip.text()) != 5:
+            return self.warn("请先填写 5 位邮编")
+        self.persist()
+        cfg = dict(self.cfg, area=self.area())
+        self.stop.clear()
+        self.setbusy(True)
+        self.status.setText("●   检测中")
+        self.go.setText(" 取消检测")
+        self.tip.setToolTip("")
+        self.tip.setText("正在检测独立 Chrome 出口 IP…")
+
+        def worker():
+            try:
+                with workspace(cfg) as tab:
+                    info = exit_ip.measure(tab, cfg["site"], True, self.stop)
+                self.q.put(info)
+                msg = "出口 IP 检测结束 · " + info["state"]
+            except Exception:
+                self.q.put({"ip": "", "state": "工作区打开失败"})
+                msg = "打开失败 · 请检查 Chrome 安装及工作区占用情况"
+            self.q.put((cfg["area"], msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def display_ip(self, info):
+        node = info.get("node", "未获取")
+        node_line = "亚马逊节点  " + node
+        details = "，".join(info.get("chains", [])) or "未读取到 Clash 链路"
+        when = info.get("time", "")
+        if info["ip"]:
+            label_ip = "出口 IP" if info["state"] == "同线路参考" else "检测站 IP"
+            line = f"{label_ip}  {info['ip']}  ·  {info['state']}  ·  {when}"
+            note = f"{info['source']} 返回的公网 IP，仅供参考，无法确认亚马逊收到的 IP。"
+        else:
+            line = f"出口 IP · {info['state']}  {when}"
+            note = "可稍后重试"
+        short = self.tip.fontMetrics().elidedText(node_line, Qt.ElideRight, max(250, self.tip.width()-6))
+        self.tip.setText(short + "\n" + line)
+        self.tip.setToolTip(f"{info.get('host', '')}  {details}\n{line}\n{note}")
+        self.log(f"{node_line}  ·  {line}  {info.get('source', '')}")
 
     def extension_menu(self):
         if self.busy or self.profile.currentData() not in chrome.ISOLATED:
@@ -502,6 +587,8 @@ class App(QWidget):
             cfg = dict(self.cfg, area=self.area())
             self.stop.clear()
             self.setbusy(True)
+            if not extension:
+                self.attach_ip(cfg)
             self.go.setText(" 关闭工作区")
             self.status.setText("●   扩展管理" if extension else "●   手动查看")
             self.log("正在打开 " + self.profile.currentText() + " · 不执行采集")
@@ -990,6 +1077,14 @@ class App(QWidget):
                     "等待 10、30、90 秒，至少遵守访问间隔。暂停可取消等待。验证与访问受限时停止。"
                 )
                 form.addWidget(recover)
+                auto_ip = controls["auto_ip"] = QCheckBox(
+                    "独立工作区打开和采集时自动检测出口 IP"
+                )
+                auto_ip.setChecked(self.cfg["auto_ip"])
+                auto_ip.setToolTip(
+                    "使用 ipify 或 checkip.amazonaws.com，并只读比对 Clash Verge 连接。可关闭后手动检测。"
+                )
+                form.addWidget(auto_ip)
                 form.addWidget(
                     label("每个关键词独立翻页，仍受主界面「本轮上限」控制。", "sub")
                 )
@@ -1115,6 +1210,7 @@ class App(QWidget):
         ]
         self.stop.clear()
         self.setbusy(True)
+        self.attach_ip(cfg)
 
         def worker():
             try:
@@ -1128,6 +1224,11 @@ class App(QWidget):
 
     def setbusy(self, b):
         self.busy = b
+        self.ip_running = False
+        self.ip_request.clear()
+        self.ip_btn.setEnabled(not b and self.profile.currentData() in chrome.ISOLATED)
+        if not b and self.tip.text().startswith(("出口 IP · 等待", "出口 IP · 下一次")):
+            self.reset_ip()
         self.update_actions()
         self.go.setEnabled(True)
         self.go.setVisible(b or self.nav.checkedId() == 0)
@@ -1141,6 +1242,9 @@ class App(QWidget):
         changed = False
         while not self.q.empty():
             msg = self.q.get()
+            if isinstance(msg, dict) and "ip" in msg:
+                self.display_ip(msg)
+                continue
             if isinstance(msg, tuple):
                 area, msg = msg
                 self.setbusy(False)

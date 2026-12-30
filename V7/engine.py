@@ -1,6 +1,7 @@
 import sys, os
 import asin_search as lean
 import pool_sender as pool
+import exit_ip
 import csv
 import itertools
 import json
@@ -640,10 +641,24 @@ def workspace(cfg):
                     raise
 
 
-def hold_tab(tab, stop):
+def maybe_ip(tab, cfg, stop, opening=False):
+    request = cfg.get("_ip_request")
+    if request is None or stop.is_set():
+        return
+    due = opening or time.monotonic() - cfg.get("_ip_at", 0) >= 900
+    if not request.is_set() and not (due and cfg.get("auto_ip", True)):
+        return
+    request.clear()
+    cfg["_ip_at"] = time.monotonic()
+    cfg["_ip_output"](exit_ip.measure(tab, cfg["site"], stop=stop))
+
+
+def hold_tab(tab, stop, cfg=None):
     from playwright.sync_api import Error
 
     while not stop.is_set() and not tab.is_closed():
+        if cfg is not None:
+            maybe_ip(tab, cfg, stop)
         try:
             tab.wait_for_timeout(250)
         except Error:
@@ -694,7 +709,7 @@ def preview(cfg, stop, log):
             log("未确认配送邮编，请在 Chrome 中检查页面和配送地址。未运行采集。")
         else:
             log("已核对配送邮编 " + cfg["zip"] + "。预览中，未运行采集。")
-        hold_tab(tab, stop)
+        hold_tab(tab, stop, cfg)
     return "已关闭独立工作区，未执行采集任务"
 
 
@@ -803,6 +818,7 @@ def browser(cfg, base, log, stop=None):
         try:
             locate(tab, base, cfg)
             log("已确认 " + cfg["area"])
+            maybe_ip(tab, cfg, stop, opening=True)
             if cfg["mode"] == lean.MODE:
 
                 def search_only(url):
@@ -811,11 +827,17 @@ def browser(cfg, base, log, stop=None):
                         r"/s(?:/ref=[a-zA-Z0-9_-]+)?/?", path.path
                     ):
                         raise ValueError("只采 ASIN 模式禁止访问详情页")
+                    maybe_ip(tab, cfg, stop)
                     return search_results(tab, url, cfg, log, stop)
 
                 yield search_only
             else:
-                yield lambda url: fetch(tab, url, cfg)
+
+                def visit_page(url):
+                    maybe_ip(tab, cfg, stop)
+                    return fetch(tab, url, cfg)
+
+                yield visit_page
         except SiteNotice as exc:
             if stop is not None:
                 log(

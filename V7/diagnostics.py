@@ -65,6 +65,12 @@ def run(App, q):
                     == seconds
                 )
             results.append("OK   配送动态等待及复查阈值")
+            import exit_ip
+
+            assert exit_ip.assessment({("a",)}, {("b",)}) == "分流不同"
+            assert exit_ip.assessment(set(), set()) == "线路未核实"
+            assert a.ip_btn.isEnabled()
+            results.append("OK   出口 IP 界面及分流判定")
             a.edit.setPlainText("robot piscine")
             assert a.add()
             a.close()
