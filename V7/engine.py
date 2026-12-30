@@ -1,3 +1,4 @@
+import protection
 import sys, os
 import asin_search as lean
 import pool_sender as pool
@@ -67,6 +68,7 @@ def database(asin_only=False):
     CREATE TABLE IF NOT EXISTS tasks(area TEXT,kind TEXT,key TEXT,page INT,source TEXT,state TEXT DEFAULT '待处理',updated TEXT,payload TEXT, PRIMARY KEY(area,kind,key,page));
     CREATE INDEX IF NOT EXISTS queue ON tasks(area,state,kind);
     CREATE TABLE IF NOT EXISTS tags(area TEXT,asin TEXT,kw TEXT,PRIMARY KEY(area,asin,kw));
+    CREATE TABLE IF NOT EXISTS daily_added(area TEXT,day TEXT,n INTEGER,PRIMARY KEY(area,day));
     CREATE TABLE IF NOT EXISTS events(at TEXT,area TEXT,message TEXT);""")
     if asin_only:
         c.execute(pool.SCHEMA)
@@ -415,6 +417,10 @@ def save(c, t, p, cfg):
                     summary = "直采去重"
             else:
                 added = push(c, area, "商品", ids, key)
+            c.execute(
+                "INSERT INTO daily_added VALUES(?,?,?) ON CONFLICT(area,day) DO UPDATE SET n=n+excluded.n",
+                (area, stamp()[:10], added),
+            )
             path = next_search_path(p, cfg["site"], num)
             if cfg["pages"] and num >= cfg["pages"]:
                 paging = f"达到每词 {cfg['pages']} 页上限"
@@ -486,7 +492,7 @@ class ServiceUnavailable(TemporaryFailure):
         raw = (retry_after or "").strip()
         try:
             if raw.isascii() and raw.isdigit():
-                self.delay = int(raw) if len(raw) < 10 else 86400
+                self.delay = min(int(raw.lstrip("0")[:16] or "0"), 10**15)
             elif raw:
                 self.delay = max(
                     0, math.ceil(parsedate_to_datetime(raw).timestamp() - time.time())
@@ -494,6 +500,12 @@ class ServiceUnavailable(TemporaryFailure):
         except (TypeError, ValueError, OverflowError, OSError):
             pass
         super().__init__("HTTP 503 · 服务暂不可用")
+
+
+class RateLimited(ValueError):
+    def __init__(self, header):
+        self.delay = ServiceUnavailable(header).delay
+        super().__init__("HTTP 429 · 请求过于频繁")
 
 
 def check_unavailable(tab, response, cfg):
@@ -512,10 +524,26 @@ def fetch(tab, url, cfg, home=False):
     response = tab.goto(url, wait_until="domcontentloaded", timeout=40000)
     if not response:
         raise TemporaryFailure("未收到网页响应")
-    if response.status == 503:
-        check_unavailable(tab, response, cfg)
+    if response.status in (401, 403, 429, 503):
+        try:
+            if response.status == 401:
+                raise SiteNotice("HTTP 401 · 请人工检查登录状态")
+            if response.status == 403:
+                raise SiteNotice("HTTP 403 · 拒绝访问，请人工检查")
+            if response.status == 429:
+                check_access(
+                    Selector(tab.content() or "<html></html>"), tab.url, cfg, False
+                )
+                raise RateLimited(response.headers.get("retry-after"))
+            check_unavailable(tab, response, cfg)
+        except SiteNotice as exc:
+            exc.delay = ServiceUnavailable(response.headers.get("retry-after")).delay
+            exc.status = str(response.status)
+            raise
     if response.status in (408, 500, 502, 504):
-        raise TemporaryFailure(f"HTTP {response.status}")
+        failure = TemporaryFailure(f"HTTP {response.status}")
+        failure.delay = ServiceUnavailable(response.headers.get("retry-after")).delay
+        raise failure
     if response.status != 200:
         raise ValueError(f"HTTP {response.status}，已停止")
     tab.wait_for_timeout(1100 if home else cfg["wait"] * 1000)
@@ -702,6 +730,26 @@ def preview(cfg, stop, log):
         try:
             locate(tab, "https://www.amazon." + cfg["site"] + "/", cfg)
         except ValueError as exc:
+            if isinstance(exc, (SiteNotice, RateLimited, ServiceUnavailable)):
+                with closing(protection.connect(DATA)) as db:
+                    guard = protection.Guard(db, cfg["site"])
+                    outcome = (
+                        "429"
+                        if isinstance(exc, RateLimited)
+                        else "503"
+                        if isinstance(exc, ServiceUnavailable)
+                        else getattr(exc, "status", "notice")
+                    )
+                    guard.failure(
+                        outcome,
+                        0,
+                        max(60 if outcome == "503" else 0, getattr(exc, "delay", 0)),
+                        str(exc)[:100],
+                        True,
+                    )
+                log("等待查看 · " + str(exc))
+                hold_tab(tab, stop)
+                return "已停止 · " + str(exc)
             log("预览 · " + str(exc) + "，请在 Chrome 中查看。未运行采集。")
         except Error:
             if tab.is_closed():
@@ -839,6 +887,8 @@ def browser(cfg, base, log, stop=None):
 
                 yield visit_page
         except SiteNotice as exc:
+            if cfg.get("_notice"):
+                cfg["_notice"](exc)
             if stop is not None:
                 log(
                     "等待查看 · "
@@ -906,77 +956,137 @@ class CollectorSession:
             log,
         )
         self.visit = None
-        self.last = None
+        self.guard = cfg.get("_guard")
+        self.started = None
+        if self.guard:
+            cfg["_notice"] = self.notice
         self.enabled = cfg["profile"] in ISOLATED and cfg.get("auto_recover", True)
+
+    def notice(self, exc):
+        if self.guard and not getattr(exc, "recorded", False):
+            self.guard.failure(
+                getattr(exc, "status", "notice"),
+                time.monotonic() - self.started,
+                getattr(exc, "delay", 0),
+                str(exc)[:100],
+                True,
+            )
+            exc.recorded = True
 
     def read(self, url):
         interval = self.cfg["interval"]
+        rest = int(self.cfg.get("rest", 0))
+        g = self.guard
+        if g:
+            if g.row["manual"]:
+                raise ValueError("请先人工确认 · " + g.row["reason"])
+            wait = protection.remaining(g.row)
+            if wait:
+                if g.row["streak"]:
+                    self.log(f"自动恢复 · {g.row['reason']} · 剩余 {wait} 秒")
+                if self.stop.wait(wait):
+                    raise lean.Paused
+                if g.row["streak"]:
+                    self.log("已恢复 · 保护等待结束，低速试读当前页")
         for attempt in range(len(RETRY_DELAYS) + 1):
             if self.stop.is_set():
                 raise lean.Paused
+            self.started = time.monotonic()
             try:
                 if self.visit is None:
                     self.visit = self.stack.enter_context(
                         browser(self.cfg, self.base, self.log, self.stop)
                     )
-                if self.last is not None and self.stop.wait(
-                    max(0, self.last + interval - time.monotonic())
-                ):
-                    raise lean.Paused
                 if self.stop.is_set():
                     raise lean.Paused
-                self.last = time.monotonic()
+                self.started = time.monotonic()
                 result = self.visit(url)
-                if self.stop.is_set():
-                    raise lean.Paused
-                if attempt:
-                    self.log("已恢复 · 当前页读取成功")
-                return result
+            except SiteNotice as exc:
+                self.notice(exc)
+                raise
             except Exception as exc:
                 kind = recovery_kind(exc)
-                if not self.enabled or not kind:
+                limited = isinstance(exc, RateLimited)
+                unavailable = isinstance(exc, ServiceUnavailable)
+                if isinstance(exc, lean.Paused):
                     raise
-                if self.stop.is_set():
-                    raise lean.Paused from exc
-                reason = (
-                    str(exc)
-                    .split("\n")[0]
-                    .replace("，已停止", "")
-                    .replace("，本页保留待处理", "")
-                    .replace("本页保留待处理。", "")[:105]
-                    or type(exc).__name__
+                if not kind and not limited:
+                    if g:
+                        g.failure(
+                            "error",
+                            time.monotonic() - self.started,
+                            interval,
+                            "页面读取异常",
+                        )
+                    raise
+                count = max(attempt, g.row["streak"] if g else 0)
+                idx = min(count, len(RETRY_DELAYS) - 1)
+                delay = max(rest, interval, RETRY_DELAYS[idx], getattr(exc, "delay", 0))
+                if unavailable:
+                    delay = max(delay, (60, 180, 600)[idx])
+                if limited:
+                    delay = max(delay, 900)
+                outcome = (
+                    "429"
+                    if limited
+                    else "503"
+                    if unavailable
+                    else "timeout"
+                    if isinstance(exc, TimeoutError)
+                    or "timeout" in type(exc).__name__.lower()
+                    else "network"
                 )
-                if isinstance(exc, ServiceUnavailable) and (
-                    attempt == len(RETRY_DELAYS) or exc.delay > 3600
-                ):
-                    raise ValueError(
-                        f"HTTP 503 · 服务持续不可用或等待过长，当前页保留待处理。服务端要求等待 {exc.delay} 秒"
-                        if exc.delay
-                        else "HTTP 503 · 服务持续不可用，当前页保留待处理"
-                    ) from exc
-                if attempt == len(RETRY_DELAYS):
-                    if self.visit is None or kind == "restart":
+                reason = {
+                    "429": "HTTP 429 限流",
+                    "503": "HTTP 503 服务暂不可用",
+                    "timeout": "页面超时",
+                    "network": "网络或工作区异常",
+                }[outcome]
+                code = re.search(r"net::ERR_[A-Z_]+|HTTP [0-9]{3}", str(exc))
+                if code and code[0] not in reason:
+                    reason += " · " + code[0]
+                elif isinstance(exc, lean.PluginUnavailable):
+                    reason = "卖家精灵未加载"
+                if g:
+                    delay = g.failure(
+                        outcome, time.monotonic() - self.started, delay, reason
+                    )
+                    reason = g.row["reason"]
+                    if g.row["manual"]:
                         raise ValueError(
-                            "工作区恢复失败，当前任务保留待处理 · " + reason
+                            ("服务持续不可用 · " if unavailable else "")
+                            + reason
+                            + "，请人工确认，当前任务保留待处理"
                         ) from exc
-                    raise TemporaryFailure(reason) from exc
+                if not self.enabled:
+                    raise
+                if count >= len(RETRY_DELAYS) or delay > 3600:
+                    raise ValueError(
+                        f"{reason}，保护等待 {delay} 秒，当前任务保留待处理"
+                    ) from exc
                 restart = (
                     self.visit is None
                     or kind == "restart"
-                    or (attempt == 1 and not isinstance(exc, ServiceUnavailable))
+                    or (attempt == 1 and not (limited or unavailable))
                 )
                 if restart:
                     self.stack.close()
                     self.visit = None
-                delay = max(interval, RETRY_DELAYS[attempt])
-                if isinstance(exc, ServiceUnavailable):
-                    delay = max(delay, exc.delay, (60, 180, 600)[attempt])
                 action = "重启独立 Chrome 并重试" if restart else "重试当前页"
                 self.log(
-                    f"自动恢复 · {reason} · {delay} 秒后{action}（{attempt + 1}/{len(RETRY_DELAYS)}）"
+                    f"自动恢复 · {reason} · {delay} 秒后{action}（{count + 1}/{len(RETRY_DELAYS)}）"
                 )
                 if self.stop.wait(delay):
                     raise lean.Paused from exc
+                self.log("已恢复 · 等待结束，低速试读当前页")
+                continue
+            if g:
+                g.success(time.monotonic() - self.started, interval, rest)
+            if self.stop.is_set():
+                raise lean.Paused
+            if attempt:
+                self.log("已恢复 · 当前页读取成功")
+            return result
 
 
 def defer_page(c, t, exc):
@@ -1042,7 +1152,8 @@ def run(cfg, stop, log):
         service = pool.settings(cfg, area) if light else {}
         auto = service.get("auto", False)
         failed = False
-        with ExitStack() as stack:
+        with ExitStack() as stack, closing(protection.connect(DATA)) as guard_db:
+            cfg = dict(cfg, _guard=protection.Guard(guard_db, cfg["site"]))
             session = CollectorSession(stack, cfg, base, stop, log)
             failures = 0
             weak_pages = 0

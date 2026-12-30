@@ -282,6 +282,9 @@ class TestV7(unittest.TestCase):
             ):
                 e.run(cfg, threading.Event(), lambda _: None)
             visit.assert_called_once()
+            with closing(e.protection.connect(e.DATA)) as db:
+                with db:
+                    db.execute("DELETE FROM protection")
         stop = threading.Event()
         visit = Mock(side_effect=e.TemporaryFailure("timeout"))
         with patch.object(e, "browser", return_value=nullcontext(visit)):
@@ -290,6 +293,11 @@ class TestV7(unittest.TestCase):
                 e.run(cfg, stop, lambda m: stop.set() if "自动恢复" in m else None),
             )
             visit.assert_called_once()
+            with closing(e.protection.connect(e.DATA)) as db, db:
+                self.assertGreater(
+                    e.protection.remaining(e.protection.state(db, "fr")), 0
+                )
+                db.execute("UPDATE protection SET deadline=0")
             with self.assertRaises(e.TemporaryFailure):
                 e.run(dict(cfg, auto_recover=False), threading.Event(), lambda _: None)
         with closing(e.database()) as db:
@@ -297,32 +305,28 @@ class TestV7(unittest.TestCase):
                 db.execute("select state from tasks").fetchone()[0], "待处理"
             )
 
-    def test_recovery_defer(self):
+    def test_breaker_retains_queue(self):
         from unittest.mock import Mock
 
         cfg = dict(CFG, mode="只搜索", interval=0, limit=0)
         with closing(e.database()) as db, db:
-            e.push(db, AREA, "搜索", ["one", "two", "three", "four", "five"])
-        visit = Mock(
-            side_effect=[e.TemporaryFailure("502")] * 4
-            + [e.Selector(SEARCH)]
-            + [ConnectionResetError("reset")] * 12
-        )
+            e.push(db, AREA, "搜索", ["one", "two"])
+        visit = Mock(side_effect=ConnectionResetError("reset"))
+        stop = Mock()
+        stop.is_set.return_value = stop.wait.return_value = False
         with (
             patch.object(e, "browser", side_effect=lambda *x: nullcontext(visit)),
-            patch.object(e, "RETRY_DELAYS", (0, 0, 0)),
-            self.assertRaisesRegex(ValueError, "连续 3 项"),
+            self.assertRaisesRegex(ValueError, "人工确认"),
         ):
-            e.run(cfg, threading.Event(), lambda _: None)
+            e.run(cfg, stop, lambda _: None)
+        self.assertEqual(visit.call_count, 4)
+        self.assertEqual([c.args[0] for c in stop.wait.call_args_list], [10, 30, 900])
         with closing(e.database()) as db:
             self.assertEqual(
-                [
-                    r[0]
-                    for r in db.execute(
-                        "select state from tasks where kind='搜索' order by rowid"
-                    )
-                ],
-                ["待复查", "已搜索", "待复查", "待复查", "待处理"],
+                db.execute(
+                    "SELECT count(*) FROM tasks WHERE state='待处理'"
+                ).fetchone()[0],
+                2,
             )
 
     def test_503_wait(self):
@@ -382,7 +386,7 @@ class TestV7(unittest.TestCase):
         ):
             e.run(CFG, stop, lambda _: None)
         self.assertEqual(visit.call_count, 4)
-        for wait in (60, 180, 600):
+        for wait in (60, 180, 900):
             stop.wait.assert_any_call(wait)
         with closing(e.database()) as db:
             self.assertEqual(
@@ -732,6 +736,10 @@ class TestV7(unittest.TestCase):
             e.preview(CFG, stop, record)
             self.assertTrue(stop.is_set())
             stop.clear()
+            with closing(e.protection.connect(e.DATA)) as db:
+                guard = e.protection.Guard(db, "fr")
+                self.assertTrue(guard.row["manual"])
+                guard.acknowledge()
             with self.assertRaisesRegex(e.SiteNotice, "站点首页.*人工验证"):
                 e.run(CFG, stop, record)
         self.assertTrue(stop.is_set())

@@ -71,6 +71,14 @@ def run(App, q):
             assert exit_ip.assessment(set(), set()) == "线路未核实"
             assert a.ip_btn.isEnabled()
             results.append("OK   出口 IP 界面及分流判定")
+            guard = e.protection.Guard(a.guard_db, "fr")
+            guard.failure("429", 1, 1200, "HTTP 429 限流")
+            a.refresh_guard()
+            assert "退避等待" in a.health.text() and "429" in a.health.text()
+            with closing(e.protection.connect(e.DATA)) as check:
+                assert e.protection.remaining(e.protection.state(check, "fr")) > 1190
+                assert e.protection.remaining(e.protection.state(check, "de")) == 0
+            results.append("OK   站点保护、倒计时与退避持久化")
             a.edit.setPlainText("robot piscine")
             assert a.add()
             a.close()

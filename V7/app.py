@@ -1,3 +1,4 @@
+import protection, time, sqlite3
 import os, json, threading, queue, subprocess, traceback, re, math, sys
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QRegularExpressionValidator, QShortcut, QKeySequence
@@ -50,7 +51,7 @@ class App(QWidget):
         super().__init__()
         self.setObjectName("root")
         self.setWindowIcon(QIcon(mark()))
-        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.6.2")
+        self.setWindowTitle("Parcel   /   Amazon 采集工作台   V7.7")
         size = self.screen().availableGeometry()
         self.resize(min(size.width() - 48, 1220), min(size.height() - 60, 840))
         self.setMinimumSize(945, 580)
@@ -65,6 +66,7 @@ class App(QWidget):
             pages="1",
             limit="5",
             interval="15",
+            rest="5",
             wait="4",
             days="5",
             low="25",
@@ -96,6 +98,8 @@ class App(QWidget):
         if not self.cfg.get("asin_upgrade") or self.cfg["mode"] == "只采合格 ASIN":
             self.cfg.update(mode=lean.MODE, kind="搜索", asin_upgrade=True)
         self.db = database(self.cfg["mode"] == lean.MODE)
+        self.guard_db = protection.connect(DATA)
+        self.stats_at = 0
         self.q = queue.Queue()
         self.stop = threading.Event()
         self.busy = False
@@ -109,7 +113,7 @@ class App(QWidget):
         logo.setPixmap(mark())
         nav.addWidget(logo)
         nav.addWidget(label("Parcel", "brand"))
-        nav.addWidget(label("V7.6.2", "version"))
+        nav.addWidget(label("V7.7", "version"))
         nav.addSpacing(36)
         self.nav = QButtonGroup(self)
         for i, (t, ic) in enumerate(
@@ -152,6 +156,19 @@ class App(QWidget):
         heading.addWidget(self.note)
         self.go = btn(" 开始采集", self.start, "play", "primary")
         heading.addWidget(self.go)
+        panel = QFrame()
+        panel.setObjectName("card")
+        self.body.addWidget(panel)
+        strip = layout(panel, True, pad=(14, 8, 14, 8), gap=12)
+        self.health = label("站点就绪", "field")
+        self.health.setTextFormat(Qt.PlainText)
+        strip.addWidget(self.health)
+        strip.addStretch()
+        self.metrics = label("", "sub")
+        strip.addWidget(self.metrics)
+        self.metrics.setToolTip(
+            "近 60 分钟按本站点采集尝试统计，包含重试和工作区打开失败。成功指成功读页，不要求商品合格。今日新增按本机日期、站点、邮编和当前数据库统计，自 V7.7 开始累计。"
+        )
         self.compose = QWidget()
         self.compose.setFixedHeight(303)
         self.body.addWidget(self.compose)
@@ -376,6 +393,7 @@ class App(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(200)
+        self.refresh_guard()
         self.mode.currentIndexChanged.connect(self.change_mode)
         self.change_mode(initial=True)
         for at, area, msg in reversed(
@@ -453,6 +471,7 @@ class App(QWidget):
     def reset_ip(self, *args):
         isolated = self.profile.currentData() in chrome.ISOLATED
         self.ip_btn.setEnabled(isolated and not self.busy)
+        self.stats_at = 0
         self.tip.setToolTip("")
         self.tip.setText(
             "出口 IP · 未检测    点击顶部「检测出口 IP」"
@@ -474,7 +493,74 @@ class App(QWidget):
         cfg["_ip_request"] = self.ip_request
         cfg["_ip_output"] = self.q.put
 
+    def refresh_guard(self):
+        self.stats_at = time.monotonic() + 0.9
+        site = self.site.currentData()
+        try:
+            row = protection.state(self.guard_db, site)
+            stats = protection.summary(self.guard_db, site)
+            day = self.db.execute(
+                "SELECT n FROM daily_added WHERE area=? AND day=?",
+                (self.area(), stamp()[:10]),
+            ).fetchone()
+        except sqlite3.Error:
+            self.health.setText("保护记录暂不可读")
+            self.metrics.clear()
+            return
+        wait = protection.remaining(row)
+        streak = row["streak"]
+        if row["manual"]:
+            title = "需人工确认"
+        elif wait and streak:
+            title = "站点熔断" if streak >= 3 else "退避等待"
+        elif wait:
+            title = row["reason"]
+        elif row["slow"]:
+            title = "恢复降速"
+        else:
+            title = "站点就绪"
+        if streak:
+            code = re.search(r"HTTP (\d{3})", row["reason"])
+            if code:
+                title += " · " + code[1]
+        if wait:
+            title += "  " + protection.duration(wait)
+        if streak:
+            title += f"  ·  连续异常 {streak}"
+        self.health.setText(title)
+        self.health.setStyleSheet(
+            "color:#b54708;font-weight:600"
+            if streak or row["manual"]
+            else "color:#087968;font-weight:600"
+        )
+        self.health.setToolTip(
+            row["reason"]
+            if wait or streak
+            else (
+                f"连续成功 {row['slow']} 页后恢复常规间隔"
+                if row["slow"]
+                else "当前站点没有待执行的退避"
+            )
+        )
+        n = stats["n"]
+        rate = f"{stats['ok'] / n:.1%}" if n else "—"
+        avg = f"{stats['avg']:.1f}s" if n else "—"
+        self.metrics.setText(
+            f"近 1 小时  {n} 次  ·  成功 {rate}  ·  均时 {avg}  ·  429  {stats['limited'] or 0}  ·  503  {stats['unavailable'] or 0}  ·  超时 {stats['timeout'] or 0}   |   今日新增 {day[0] if day else 0:,} ASIN"
+        )
+
+    def blocked_check(self):
+        row = protection.state(self.guard_db, self.site.currentData())
+        if row["streak"] and protection.remaining(row):
+            self.warn(
+                f"{row['reason']}，请等待 {protection.duration(protection.remaining(row))} 后再访问。"
+            )
+            return True
+        return False
+
     def check_ip(self):
+        if self.blocked_check():
+            return
         if self.profile.currentData() not in chrome.ISOLATED:
             return
         if self.busy:
@@ -590,6 +676,8 @@ class App(QWidget):
         d.exec()
 
     def open_user(self, checked=False, *, extension=None):
+        if not extension and self.blocked_check():
+            return
         if self.busy:
             return
         if self.profile.currentData() in chrome.ISOLATED:
@@ -693,14 +781,14 @@ class App(QWidget):
         if self.direct():
             self.note.setText(
                 page_note
-                + f"ASIN 直采    ·    仅去重    ·    间隔 {c['interval']} 秒   "
+                + f"ASIN 直采    ·    仅去重    ·    起始 {c['interval']}s · 页后 {c['rest']}s   "
             )
             return
         self.note.setText(
             page_note
             + f"€{c['low']} – {c['high']}    ·    "
             + (f"{c['days']} 天内送达" if int(c["days"]) else "不限时效")
-            + f"    ·    间隔 {c['interval']} 秒   "
+            + f"    ·    起始 {c['interval']}s · 页后 {c['rest']}s   "
         )
 
     def navigate(self, i):
@@ -1009,8 +1097,8 @@ class App(QWidget):
     def options(self):
         d = QDialog(self)
         d.setWindowTitle("采集设置")
-        d.setFixedWidth(480)
-        form = layout(d, pad=22, gap=8)
+        d.setFixedWidth(570)
+        form = layout(d, pad=20, gap=7)
         form.addWidget(label("访问与翻页", "head"))
         controls = {}
         if self.lean_mode():
@@ -1030,7 +1118,8 @@ class App(QWidget):
         for group in [
             [
                 ("pages", "每个关键词最多页数"),
-                ("interval", "访问间隔（秒）"),
+                ("interval", "起始间隔（秒）"),
+                ("rest", "页后休息（秒）"),
                 ("wait", "渲染等待（秒）"),
             ],
             [
@@ -1063,6 +1152,11 @@ class App(QWidget):
             for k, t in group:
                 controls[k] = QLineEdit(str(self.cfg[k]))
                 field(line, t, controls[k])
+                if k == "rest":
+                    controls[k].setObjectName("pageRest")
+                    controls[k].setToolTip(
+                        "页面读完后至少等待这些秒数，可填 0。与起始间隔同时生效，取较晚的时间。"
+                    )
             if group[0][0] == "pages":
                 page_edit = controls["pages"]
                 page_edit.setObjectName("keywordPages")
@@ -1086,7 +1180,7 @@ class App(QWidget):
                 recover.setObjectName("autoRecover")
                 recover.setChecked(self.cfg["auto_recover"])
                 recover.setToolTip(
-                    "等待 10、30、90 秒，至少遵守访问间隔。暂停可取消等待。验证与访问受限时停止。"
+                    "网络重试至少等待 10、30 秒，连续第三次异常暂停至少 15 分钟。暂停采集保留冷却时间。"
                 )
                 form.addWidget(recover)
                 auto_ip = controls["auto_ip"] = QCheckBox(
@@ -1163,18 +1257,19 @@ class App(QWidget):
                 if (
                     any(
                         not int(
-                            k != "days" and not (k == "pages" and unlimited.isChecked())
+                            k not in ("days", "rest")
+                            and not (k == "pages" and unlimited.isChecked())
                         )
                         <= int(c[k])
                         <= 100000
-                        for k in ("pages", "wait", "interval", "days")
+                        for k in ("pages", "wait", "interval", "rest", "days")
                     )
                     or not 0 <= float(c["low"]) <= float(c["high"]) < math.inf
                 ):
                     raise ValueError
             except ValueError:
                 return self.warn(
-                    "请检查价格区间、天数、页数和间隔。页数和秒数须为正整数。"
+                    "请检查价格区间、天数、页数和间隔。页后休息可为 0，起始间隔与渲染等待须为正整数。"
                 )
             self.cfg.update(c)
             self.persist()
@@ -1211,7 +1306,7 @@ class App(QWidget):
         cfg = self.cfg.copy()
         cfg["area"] = self.area()
         try:
-            for k in ("limit", "wait", "interval", "days", "pages"):
+            for k in ("limit", "wait", "interval", "rest", "days", "pages"):
                 cfg[k] = int(cfg[k])
             for k in ("low", "high"):
                 cfg[k] = float(cfg[k])
@@ -1220,6 +1315,23 @@ class App(QWidget):
         cfg["exclude"] = [
             x.strip() for x in re.split("[,，]", cfg["exclude"]) if x.strip()
         ]
+        guard = protection.Guard(self.guard_db, cfg["site"])
+        if guard.row["manual"]:
+            if self.blocked_check():
+                return
+            if (
+                QMessageBox.question(
+                    self,
+                    "站点保护",
+                    guard.row["reason"]
+                    + "。请先人工检查站点，确认已恢复且允许访问后再继续。是否低速恢复当前任务？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                != QMessageBox.Yes
+            ):
+                return
+            guard.acknowledge()
         self.stop.clear()
         self.setbusy(True)
         self.attach_ip(cfg)
@@ -1284,6 +1396,8 @@ class App(QWidget):
             )
         if changed:
             self.refresh(self.page)
+        if changed or time.monotonic() >= self.stats_at:
+            self.refresh_guard()
 
     def update_actions(self):
         n = len(self.table.selectionModel().selectedRows())
@@ -1510,6 +1624,7 @@ class App(QWidget):
             event.ignore()
             return
         self.persist()
+        self.guard_db.close()
         self.db.close()
 
 
